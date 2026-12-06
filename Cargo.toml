@@ -1,0 +1,42 @@
+[package]
+name = "pace"
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.100.1"
+description = "Hard-budget typed object storage and resource-aware concurrent coordination for Rust."
+readme = "README.md"
+license = "Apache-2.0"
+repository = "https://codeberg.org/civitas-project/pace"
+keywords = ["allocator", "memory", "concurrency", "resource-budget", "storage"]
+categories = ["memory-management", "concurrency", "data-structures"]
+include = [
+    "/Cargo.toml",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/src/**",
+    "/examples/*.rs",
+    "/tests/**",
+    "/benches/**",
+    "/docs/getting-started.md",
+    "/docs/concepts.md",
+    "/docs/memory-budget.md",
+    "/docs/concurrency.md",
+    "/docs/streams.md",
+    "/docs/dependencies.md",
+    "/docs/recovery.md",
+    "/docs/architecture.md",
+    "/docs/benchmarks.md",
+    "/docs/compatibility.md",
+    "/docs/release-process.md",
+]
+
+[dependencies]
+
+[[bench]]
+name = "pace_bench"
+harness = false
+
+[package.metadata.docs.rs]
+default-target = "x86_64-unknown-linux-gnu"
+targets = []

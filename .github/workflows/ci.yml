@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    # Weekly Miri/targeted-soak pass (see the miri job).
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt-clippy-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install qualified toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Check all targets
+        run: cargo check --locked --offline --all-targets
+      - name: Clippy (deny warnings)
+        run: cargo clippy --locked --offline --all-targets -- -D warnings
+
+  test-debug:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install qualified toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
+      - name: Debug tests, doctests and examples
+        run: |
+          cargo test --locked --offline
+          cargo test --locked --offline --doc
+          cargo test --locked --offline --examples
+
+  test-release:
+    runs-on: ubuntu-latest
+    needs: test-debug
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install qualified toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
+      - name: Release tests
+        run: cargo test --locked --offline --release
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install qualified toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
+      - name: Rustdoc with warnings denied
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --offline --no-deps
+
+  miri:
+    # Manual/scheduled only: targeted Miri fixtures with the documented
+    # leak-check exemption for intentional-retention cases.
+    if: github.event_name != 'pull_request' && github.event_name != 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nightly toolchain
+        run: |
+          rustup toolchain install nightly --profile minimal --no-self-update
+          rustup component add miri rust-src --toolchain nightly
+          rustup default nightly
+      - name: Targeted Miri tests
+        env:
+          MIRIFLAGS: "-Zmiri-ignore-leaks"
+        run: |
+          cargo miri test --locked --offline --lib -- \
+            stream_finish_records \
+            tracker_exhaustion_fails_closed \
+            create_stream_faults \
+            stream_append_resize_insert_faults \
+            grant_certificate_rejects \
+            cancellation_fanout_releases_all_effects
