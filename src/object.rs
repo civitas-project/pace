@@ -938,38 +938,6 @@ impl EngineCore {
         Ok(ptr)
     }
 
-    pub(crate) fn acquire_read_shared<T: 'static>(
-        &self,
-        instance: InstanceId,
-        h: Handle<T>,
-    ) -> Result<NonNull<u8>, Error> {
-        self.validate_handle(instance, h)?;
-        let obj = self.lookup_alive(h.slot, TypeId::of::<T>())?;
-        obj.slow_acquire_read()?;
-        if let Some(ext) = obj.extent {
-            assert!(self.memory.increment_lease(ext.page_slot));
-        } else {
-            self.zst_active_leases.fetch_add(1, Ordering::SeqCst);
-        }
-        Ok(obj.ptr)
-    }
-
-    pub(crate) fn acquire_write_shared<T: 'static>(
-        &self,
-        instance: InstanceId,
-        h: Handle<T>,
-    ) -> Result<NonNull<u8>, Error> {
-        self.validate_handle(instance, h)?;
-        let obj = self.lookup_alive(h.slot, TypeId::of::<T>())?;
-        obj.slow_acquire_write()?;
-        if let Some(ext) = obj.extent {
-            assert!(self.memory.increment_lease(ext.page_slot));
-        } else {
-            self.zst_active_leases.fetch_add(1, Ordering::SeqCst);
-        }
-        Ok(obj.ptr)
-    }
-
     pub(crate) fn release_read(&mut self, root: &PageRoot, slot: SlotKey) {
         let page_slot = if let Some(entry) = self.objects.get_mut(slot) {
             let obj = entry.get_mut();
@@ -1388,8 +1356,7 @@ impl EngineCore {
             let pre_incomplete = self.quarantined_objects > 0
                 || self.zst_active_leases.load(Ordering::SeqCst) > 0
                 || self.memory.has_retained_obligations()
-                || self.objects.len() > 0
-                || self.streams.has_active_streams();
+                || self.objects.len() > 0;
             if pre_incomplete {
                 return Err(Error::IncompleteClose);
             }
@@ -2425,8 +2392,9 @@ impl LocalPace {
     /// On failure the local root is returned intact inside `ConvertError`.
     /// - `Closed` if the root is not `Active`.
     /// - `Conflict` if any object is busy, any lease (including zero-sized
-    ///   object leases) is active, any stream is live, or any object is
-    ///   quarantined.
+    ///   object leases) is active, or any object is quarantined. Idle live
+    ///   streams are preserved; an in-flight stream operation finishes
+    ///   first because conversion takes the directory lock.
     /// - `IncompatibleMode` if any object was not inserted as shareable
     ///   (`insert_shareable*`).
     /// - `IdExhausted` if no request-instance ID can be issued.
@@ -2444,7 +2412,6 @@ impl LocalPace {
             } else if state.quarantined_objects > 0
                 || state.zst_active_leases.load(Ordering::SeqCst) > 0
                 || state.memory.has_active_leases_or_quarantine()
-                || state.streams.has_active_streams()
             {
                 Err(Error::Conflict)
             } else {

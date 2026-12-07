@@ -186,6 +186,7 @@ impl WorkerPool {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn panicked_job_count(&self) -> usize {
         self.panicked_jobs.load(Ordering::SeqCst)
     }

@@ -116,8 +116,6 @@ pub(crate) struct StreamDescriptor {
     head: Option<SlotKey>,
     tail: Option<SlotKey>,
     len: usize,
-    mapping_version: u64,
-    active_ranges: usize,
 }
 
 pub(crate) struct Overwrite<'a> {
@@ -169,16 +167,6 @@ impl StreamEngine {
         self.streams.len()
     }
 
-    pub(crate) fn has_active_streams(&self) -> bool {
-        let mut active = false;
-        self.streams.for_each(&mut |_, desc| {
-            if desc.get().active_ranges > 0 {
-                active = true;
-            }
-        });
-        active
-    }
-
     fn validate_stream(
         &self,
         instance: InstanceId,
@@ -208,8 +196,6 @@ impl StreamEngine {
                 head: None,
                 tail: None,
                 len: 0,
-                mapping_version: 1,
-                active_ranges: 0,
             },
         )
         .map_err(|(e, _)| e)?;
@@ -221,10 +207,6 @@ impl StreamEngine {
 
     pub(crate) fn stream_len(&self, instance: InstanceId, id: StreamId) -> Result<usize, Error> {
         Ok(self.validate_stream(instance, id)?.len)
-    }
-
-    pub(crate) fn mapping_version(&self, instance: InstanceId, id: StreamId) -> Result<u64, Error> {
-        Ok(self.validate_stream(instance, id)?.mapping_version)
     }
 
     /// Reads exact `dst.len()` bytes starting at `offset` into `dst`.
@@ -465,7 +447,6 @@ impl StreamEngine {
             desc.tail = prev_slot;
         }
         desc.len = cur_len + src.len();
-        desc.mapping_version = desc.mapping_version.wrapping_add(1);
         Ok(())
     }
 
@@ -628,7 +609,6 @@ impl StreamEngine {
 
         let desc = self.streams.get_mut(desc_slot).unwrap().get_mut();
         desc.len = cur_len + src.len();
-        desc.mapping_version = desc.mapping_version.wrapping_add(1);
         Ok(())
     }
 
@@ -712,7 +692,6 @@ impl StreamEngine {
 
         let desc = self.streams.get_mut(id.slot).unwrap().get_mut();
         desc.len = cur_len - len;
-        desc.mapping_version = desc.mapping_version.wrapping_add(1);
         if self.segments.len() == 0 {
             self.segments.teardown(root);
         }
@@ -817,7 +796,6 @@ impl StreamEngine {
             desc.tail = prev_slot;
         }
         desc.len = new_len;
-        desc.mapping_version = desc.mapping_version.wrapping_add(1);
         Ok(())
     }
 
@@ -829,9 +807,6 @@ impl StreamEngine {
     ) -> Result<(), Error> {
         let head = {
             let desc = self.validate_stream(instance, id)?;
-            if desc.active_ranges > 0 {
-                return Err(Error::Conflict);
-            }
             desc.head
         };
         let mut cur = head;

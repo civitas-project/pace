@@ -25,15 +25,11 @@ const MAX_WORK_STEPS: usize = 96;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WorkBudget {
     remaining: usize,
-    consumed: usize,
 }
 
 impl WorkBudget {
     pub(crate) const fn new(remaining: usize) -> Self {
-        Self {
-            remaining,
-            consumed: 0,
-        }
+        Self { remaining }
     }
 
     pub(crate) fn try_consume(&mut self, units: usize) -> bool {
@@ -41,16 +37,11 @@ impl WorkBudget {
             return false;
         }
         self.remaining -= units;
-        self.consumed = self.consumed.saturating_add(units);
         true
     }
 
     pub(crate) const fn remaining(&self) -> usize {
         self.remaining
-    }
-
-    pub(crate) const fn consumed(&self) -> usize {
-        self.consumed
     }
 }
 
@@ -146,9 +137,7 @@ impl RequestId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum EffectTarget {
     Object(SlotKey),
-    Page(SlotKey),
     Stream(SlotKey),
-    GraphNode(SlotKey),
     RootGate,
 }
 
@@ -156,9 +145,7 @@ impl EffectTarget {
     fn bucket(self) -> usize {
         let (tag, idx, generation) = match self {
             EffectTarget::Object(k) => (1usize, k.index, k.generation as usize),
-            EffectTarget::Page(k) => (2, k.index, k.generation as usize),
             EffectTarget::Stream(k) => (3, k.index, k.generation as usize),
-            EffectTarget::GraphNode(k) => (4, k.index, k.generation as usize),
             EffectTarget::RootGate => (5, 0, 0),
         };
         tag.wrapping_mul(0x9E37_79B9)
@@ -170,9 +157,7 @@ impl EffectTarget {
     fn sort_key(self) -> (u8, usize, u64) {
         match self {
             EffectTarget::Object(k) => (0, k.index, k.generation),
-            EffectTarget::Page(k) => (1, k.index, k.generation),
             EffectTarget::Stream(k) => (2, k.index, k.generation),
-            EffectTarget::GraphNode(k) => (3, k.index, k.generation),
             EffectTarget::RootGate => (4, 0, 0),
         }
     }
@@ -280,6 +265,7 @@ struct TargetQueue {
     next_in_bucket: Option<SlotKey>,
     version: u64,
     pending_writers: usize,
+    #[cfg(test)]
     dirty_scan: bool,
     permission_lanes: AtomicU16,
     claim_retry: AtomicBool,
@@ -401,7 +387,6 @@ struct GrantCertificate {
     dep_cut_clear: bool,
     fast_bypass: bool,
     prefix_walk_completed: bool,
-    versions_saturated: bool,
     targets: [(SlotKey, u64); MAX_REQ_EFFECTS],
     target_count: usize,
     claim_tokens: [Option<ClaimToken>; MAX_REQ_EFFECTS],
@@ -416,6 +401,7 @@ struct PublicationAuthority<'a> {
 }
 
 impl<'a> PublicationAuthority<'a> {
+    #[cfg(test)]
     fn none() -> Self {
         Self {
             claims: &[],
@@ -511,6 +497,7 @@ struct RequestRecord {
     state: Mutex<(RequestStatus, usize)>,
     predecessor_scan: Mutex<PredecessorScan>,
     fast_bypass: bool,
+    #[cfg(test)]
     dep_priority: bool,
     retired: bool,
     object_grant_authorized: bool,
@@ -537,20 +524,28 @@ impl RequestRecord {
 
 #[derive(Default)]
 pub(crate) struct ScanCursor {
+    #[cfg(test)]
     index: usize,
+    #[cfg(test)]
     regular: bool,
+    #[cfg(test)]
     limit: Option<usize>,
+    #[cfg(test)]
     retry: Option<SlotKey>,
+    #[cfg(test)]
     setup_credit: usize,
 }
 
 impl ScanCursor {
     pub(crate) fn targets_only() -> Self {
-        Self {
-            regular: true,
-            limit: Some(0),
-            ..Self::default()
+        #[allow(unused_mut)]
+        let mut cursor = Self::default();
+        #[cfg(test)]
+        {
+            cursor.regular = true;
+            cursor.limit = Some(0);
         }
+        cursor
     }
 }
 
@@ -703,6 +698,7 @@ impl CoordEngine {
                 cascade_next: None,
                 state: Mutex::new((RequestStatus::Pending, 0)),
                 fast_bypass: false,
+                #[cfg(test)]
                 dep_priority: false,
                 retired: false,
                 object_grant_authorized: true,
@@ -774,6 +770,7 @@ impl CoordEngine {
                         next_in_bucket: None,
                         version: 1,
                         pending_writers: 0,
+                        #[cfg(test)]
                         dirty_scan: false,
                         permission_lanes: AtomicU16::new(0),
                         claim_retry: AtomicBool::new(false),
@@ -883,6 +880,7 @@ impl CoordEngine {
                 target_slot,
             });
         }
+        #[cfg(test)]
         if !fast_bypass {
             for b in bindings[..n_eff].iter().flatten() {
                 if let Some(tq) = self.targets.get_mut(b.target_slot) {
@@ -1006,34 +1004,6 @@ impl CoordEngine {
         Ok(rec.status())
     }
 
-    pub(crate) fn object_effect_slots(
-        &self,
-        id: RequestId,
-    ) -> ([Option<(SlotKey, bool)>; MAX_REQ_EFFECTS], usize) {
-        let mut out = [None; MAX_REQ_EFFECTS];
-        if id.instance != self.instance {
-            return (out, 0);
-        }
-        let Some(rec) = self.requests.get(id.slot).map(|r| r.get()) else {
-            return (out, 0);
-        };
-        if rec.retired {
-            return (out, 0);
-        }
-        let mut count = 0usize;
-        for b_opt in rec.effects[..rec.effect_count].iter().flatten() {
-            if let EffectTarget::Object(slot) = b_opt.effect.target {
-                let is_write = !matches!(
-                    b_opt.effect.access,
-                    EffectAccess::Read | EffectAccess::ByteRangeRead { .. }
-                );
-                out[count] = Some((slot, is_write));
-                count += 1;
-            }
-        }
-        (out, count)
-    }
-
     pub(crate) fn physical_blocker(
         &self,
         id: RequestId,
@@ -1053,6 +1023,96 @@ impl CoordEngine {
                 );
                 (!available(slot, write)).then_some(binding.target_slot)
             })
+    }
+
+    /// True when `id`'s transitive blockers (same-target queue
+    /// predecessors and unresolved dependency predecessors, explored
+    /// breadth-first) include a request whose object effects conflict
+    /// with slots the calling thread already holds. Such a wait is a
+    /// transitive self-block: the blocker cannot be granted while the
+    /// caller keeps its leases, and the caller cannot release them
+    /// while parked. Bounded traversal; exceeding the budget while
+    /// leases are held fails closed (`true`).
+    pub(crate) fn waits_on_held(&self, id: RequestId, held: &[Option<(SlotKey, bool)>]) -> bool {
+        const MAX_VISITED: usize = 256;
+        let mut visited: [Option<SlotKey>; MAX_VISITED] = [None; MAX_VISITED];
+        let mut tail = 0usize;
+        visited[tail] = Some(id.slot);
+        tail += 1;
+        let mut head = 0usize;
+        while head < tail {
+            let cur = visited[head].expect("visited slot");
+            head += 1;
+            let Some(rec) = self.requests.get(cur).map(|r| r.get()) else {
+                continue;
+            };
+            if rec.retired || rec.status().is_terminal() {
+                continue;
+            }
+            // Does this blocker's footprint conflict with a held lease?
+            let conflicts = rec.effects[..rec.effect_count]
+                .iter()
+                .flatten()
+                .any(|binding| {
+                    let EffectTarget::Object(slot) = binding.effect.target else {
+                        return false;
+                    };
+                    let pred_write = !matches!(
+                        binding.effect.access,
+                        EffectAccess::Read | EffectAccess::ByteRangeRead { .. }
+                    );
+                    held.iter().flatten().any(|&(held_slot, held_write)| {
+                        held_slot == slot && (held_write || pred_write)
+                    })
+                });
+            if conflicts {
+                return true;
+            }
+            // Expand queue predecessors: earlier nodes in each target queue.
+            for binding in rec.effects[..rec.effect_count].iter().flatten() {
+                let mut cursor = self
+                    .targets
+                    .get(binding.target_slot)
+                    .and_then(|t| t.get().head);
+                while let Some(node_slot) = cursor {
+                    if node_slot == binding.queue_node {
+                        break;
+                    }
+                    let Some(node) = self.queue_nodes.get(node_slot).map(|n| n.get()) else {
+                        break;
+                    };
+                    let pred_req = node.request;
+                    cursor = node.next;
+                    if !visited[..tail].contains(&Some(pred_req)) {
+                        if tail == MAX_VISITED {
+                            return true; // fail closed: proof budget exhausted
+                        }
+                        visited[tail] = Some(pred_req);
+                        tail += 1;
+                    }
+                }
+            }
+            // Expand unresolved dependency predecessors.
+            let mut sub = rec.incoming_head;
+            while let Some(sub_slot) = sub {
+                let Some(sn) = self.sub_nodes.get(sub_slot).map(|n| n.get()) else {
+                    break;
+                };
+                let (pred_req, next) = (sn.pred, sn.incoming_next);
+                sub = next;
+                if sn.resolved {
+                    continue;
+                }
+                if !visited[..tail].contains(&Some(pred_req)) {
+                    if tail == MAX_VISITED {
+                        return true; // fail closed: proof budget exhausted
+                    }
+                    visited[tail] = Some(pred_req);
+                    tail += 1;
+                }
+            }
+        }
+        false
     }
 
     pub(crate) fn release_permission(&self, object: SlotKey) -> u16 {
@@ -1099,6 +1159,7 @@ impl CoordEngine {
     /// Checks whether `id` is eligible for all-or-none grant and transitions
     /// `Pending -> Granted` if so.
     /// Returns `Ok(true)` if granted (or already `Granted`), `Ok(false)` if blocked.
+    #[cfg(test)]
     pub(crate) fn try_grant(&mut self, id: RequestId) -> Result<bool, Error> {
         self.try_grant_inner(id, false)
     }
@@ -1512,6 +1573,7 @@ impl CoordEngine {
         }
     }
 
+    #[cfg(test)]
     fn try_grant_inner(&mut self, id: RequestId, bypass_only: bool) -> Result<bool, Error> {
         loop {
             let mut budget = WorkBudget::new(MAX_WORK_STEPS);
@@ -1523,6 +1585,7 @@ impl CoordEngine {
         }
     }
 
+    #[cfg(test)]
     fn try_grant_budgeted(
         &mut self,
         id: RequestId,
@@ -1796,10 +1859,6 @@ impl CoordEngine {
             targets[target_count] = (binding.target_slot, version);
             target_count += 1;
         }
-        let versions_saturated = self.structural_revision == u64::MAX
-            || targets[..target_count]
-                .iter()
-                .any(|&(_, version)| version == u64::MAX);
         let mut claim_tokens = [None; MAX_REQ_EFFECTS];
         for (claim_count, claim) in authority.claims.iter().flatten().enumerate() {
             claim_tokens[claim_count] = Some(claim.token);
@@ -1810,7 +1869,6 @@ impl CoordEngine {
             dep_cut_clear: rec.incoming_head.is_none(),
             fast_bypass: rec.fast_bypass,
             prefix_walk_completed,
-            versions_saturated,
             targets,
             target_count,
             claim_tokens,
@@ -2083,6 +2141,7 @@ impl CoordEngine {
     /// Cancels a `Pending` or `Granted` (unaccepted) request, releasing its
     /// effect claims and cascade-canceling `required_success` dependents.
     /// Rejects `Accepted` requests (`Error::Conflict`, no forced revoke).
+    #[cfg(test)]
     pub(crate) fn cancel(&mut self, root: &PageRoot, id: RequestId) -> Result<(), Error> {
         self.cancel_with_events(root, id, |_, _| {}).map(|_| ())
     }
@@ -2234,7 +2293,10 @@ impl CoordEngine {
                 if let Some(tq) = self.targets.get_mut(t_slot) {
                     let tq_mut = tq.get_mut();
                     tq_mut.version = tq_mut.version.saturating_add(1);
-                    tq_mut.dirty_scan = true;
+                    #[cfg(test)]
+                    {
+                        tq_mut.dirty_scan = true;
+                    }
                     if is_write_like {
                         tq_mut.pending_writers = tq_mut.pending_writers.saturating_sub(1);
                     }
@@ -2281,7 +2343,10 @@ impl CoordEngine {
                     continue;
                 }
                 if succ.incoming_head.is_none() {
-                    succ.dep_priority = true;
+                    #[cfg(test)]
+                    {
+                        succ.dep_priority = true;
+                    }
                     let effects = succ.effects;
                     for binding in effects.iter().flatten() {
                         self.mark_handover(binding.target_slot);
@@ -2519,13 +2584,19 @@ impl CoordEngine {
     }
 
     pub(crate) fn has_live_requests(&self) -> bool {
-        let mut live = false;
+        self.live_request_count() > 0
+    }
+
+    /// Exact number of non-terminal (pending/granted/accepted) requests.
+    /// Terminal-but-not-retired requests are not live.
+    pub(crate) fn live_request_count(&self) -> usize {
+        let mut count = 0usize;
         self.requests.for_each(&mut |_, rec| {
             if !rec.get().status().is_terminal() {
-                live = true;
+                count += 1;
             }
         });
-        live
+        count
     }
 
     pub(crate) fn has_live_for_target(&self, target: EffectTarget) -> bool {
@@ -3229,7 +3300,10 @@ impl CoordEngine {
                     if let Some(tq) = self.targets.get_mut(b.target_slot) {
                         let tq_mut = tq.get_mut();
                         tq_mut.version = tq_mut.version.saturating_add(1);
-                        tq_mut.dirty_scan = true;
+                        #[cfg(test)]
+                        {
+                            tq_mut.dirty_scan = true;
+                        }
                         self.mark_handover(b.target_slot);
                     }
                 }
@@ -3704,7 +3778,8 @@ mod tests {
             let rec = coord.requests.get(saturated.slot).unwrap().get();
             coord.grant_certificate(rec, saturated, &PublicationAuthority::none(), true)
         };
-        assert!(saturated_cert.versions_saturated);
+        // Saturated versions cannot certify equality; validation below
+        // must still succeed via the completed protected prefix walk.
         {
             let rec = coord.requests.get(saturated.slot).unwrap().get();
             assert!(coord.validate_grant_certificate(
@@ -5942,7 +6017,6 @@ mod tests {
             coord.grant_with_authorization(candidate, false, true, &mut small),
             Ok(GrantOutcome::BudgetExhausted)
         );
-        assert_eq!(small.consumed(), 4);
         assert_eq!(small.remaining(), 0);
         assert_eq!(coord.status(candidate), Ok(RequestStatus::Pending));
 

@@ -112,10 +112,12 @@ impl<T> SlotTable<T> {
         self.len
     }
 
+    #[cfg(test)]
     pub(crate) fn scan_limit(&self) -> usize {
         self.next_fresh
     }
 
+    #[cfg(test)]
     pub(crate) fn key_at(&self, index: usize) -> Option<SlotKey> {
         let slot = self.slot_by_index(index)?;
         slot.value.as_ref()?;
@@ -620,6 +622,7 @@ impl<T> SlotTable<T> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn for_each_mut(&mut self, f: &mut impl FnMut(SlotKey, &mut T)) {
         fn walk<T>(
             node: &mut Node<T>,

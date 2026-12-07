@@ -28,10 +28,6 @@ impl CheckedLayout {
             .map(|layout| Self { layout })
     }
 
-    pub fn size(&self) -> usize {
-        self.layout.size()
-    }
-
     pub fn align(&self) -> usize {
         self.layout.align()
     }
@@ -51,6 +47,7 @@ impl CheckedLayout {
     }
 
     /// Checked byte range `[base, base + len)` inside `[0, cap)`.
+    #[cfg(test)]
     pub fn checked_range(base: usize, len: usize, cap: usize) -> Option<(usize, usize)> {
         let end = base.checked_add(len)?;
         (end <= cap).then_some((base, end))
@@ -96,6 +93,7 @@ impl CheckedLayout {
         Some(((base, start - base), (start, size), (end, base + len - end)))
     }
 
+    #[cfg(test)]
     pub fn extent_coalesce(left: (usize, usize), right: (usize, usize)) -> Option<(usize, usize)> {
         if left.1 == 0 || right.1 == 0 || left.0.checked_add(left.1)? != right.0 {
             return None;

@@ -26,14 +26,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install qualified toolchain
         run: |
-          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy --no-self-update
           rustup default 1.100.1
       - name: Format check
         run: cargo fmt --all --check
       - name: Check all targets
         run: cargo check --locked --offline --all-targets
-      - name: Clippy (deny warnings)
-        run: cargo clippy --locked --offline --all-targets -- -D warnings
+      - name: Clippy (deny warnings and dead code)
+        run: cargo clippy --locked --offline --all-targets -- -D warnings -D dead-code
 
   test-debug:
     runs-on: ubuntu-latest
@@ -75,9 +75,9 @@ jobs:
         run: cargo doc --locked --offline --no-deps
 
   miri:
-    # Manual/scheduled only: targeted Miri fixtures with the documented
-    # leak-check exemption for intentional-retention cases.
-    if: github.event_name != 'pull_request' && github.event_name != 'push'
+    # Small targeted Miri smoke on every event (unsafe-kernel/reentrancy
+    # fixtures, documented leak-check exemption for intentional-retention
+    # cases); the scheduled/manual run adds the bounded-model suite.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -97,3 +97,8 @@ jobs:
             stream_append_resize_insert_faults \
             grant_certificate_rejects \
             cancellation_fanout_releases_all_effects
+      - name: Bounded-model Miri tests (scheduled/manual only)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          MIRIFLAGS: "-Zmiri-ignore-leaks"
+        run: cargo miri test --locked --offline --lib bounded_

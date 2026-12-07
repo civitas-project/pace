@@ -1,7 +1,6 @@
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
-#![allow(dead_code)]
 
 //! PACE: Parallel Allocation & Coordination Engine.
 //!
@@ -109,8 +108,6 @@ mod memory;
 mod object;
 mod page;
 mod reentrancy;
-#[allow(dead_code)]
-mod request;
 mod resource;
 mod shared;
 mod slab;

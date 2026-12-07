@@ -1,4 +1,4 @@
-//! Hard-budget resource ledger and the prepare/grant/finalize transaction.
+//! Hard-budget resource ledger: reservation, charge, and credit shards.
 //!
 //! One authority for capacity: the ledger. Units move
 //! `U (available) <-> R (reserved) <-> A (charged)` with
@@ -10,8 +10,11 @@
 
 use std::sync::Mutex;
 
-use crate::backend::{Allocation, FallibleBackend, Owned, SharedOwned};
-use crate::{CheckedLayout, Error};
+#[cfg(test)]
+use crate::Error;
+use crate::backend::FallibleBackend;
+#[cfg(test)]
+use crate::backend::SharedOwned;
 
 /// Fixed inline bootstrap. Controlled heap allocations are charged to its ledger.
 pub struct PageRoot {
@@ -20,87 +23,8 @@ pub struct PageRoot {
     backend: FallibleBackend,
 }
 
-struct PageDescriptor<'a> {
-    _backing: Allocation<'a>,
-}
-
-/// A page and its charged descriptor, released together.
-pub struct Page<'a> {
-    _descriptor: Owned<'a, PageDescriptor<'a>>,
-}
-
-/// Charged segmented page registry. Entries are published only after acquisition.
-pub struct Registry<'a> {
-    root: &'a PageRoot,
-    head: Option<Owned<'a, RegistryEntry<'a>>>,
-    len: usize,
-}
-
-struct RegistryEntry<'a> {
-    _page: Page<'a>,
-    next: Option<Owned<'a, RegistryEntry<'a>>>,
-}
-
-impl<'a> Registry<'a> {
-    pub fn new(root: &'a PageRoot) -> Self {
-        Self {
-            root,
-            head: None,
-            len: 0,
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn insert(&mut self, layout: CheckedLayout) -> Result<(), Error> {
-        let page = self.root.allocate_page(layout)?;
-        let mut entry = self.root.backend.allocate_owned(
-            &self.root.ledger,
-            RegistryEntry {
-                _page: page,
-                next: None,
-            },
-        )?;
-        entry.get_mut().next = self.head.take();
-        self.head = Some(entry);
-        self.len += 1;
-        Ok(())
-    }
-
-    pub fn insert_batch(&mut self, layouts: &[CheckedLayout]) -> Result<(), Error> {
-        let mut staged = Registry::new(self.root);
-        for &layout in layouts {
-            staged.insert(layout)?;
-        }
-        while let Some(mut entry) = staged.head.take() {
-            staged.head = entry.get_mut().next.take();
-            entry.get_mut().next = self.head.take();
-            self.head = Some(entry);
-        }
-        self.len += staged.len;
-        Ok(())
-    }
-}
-
-impl Drop for Registry<'_> {
-    fn drop(&mut self) {
-        while let Some(mut entry) = self.head.take() {
-            self.head = entry.get_mut().next.take();
-        }
-    }
-}
-
 impl PageRoot {
-    pub(crate) fn allocate_metadata<T>(&self, value: T) -> Result<Owned<'_, T>, Error> {
-        self.backend.allocate_owned(&self.ledger, value)
-    }
-
+    #[cfg(test)]
     pub(crate) fn allocate_shared<T>(&self, value: T) -> Result<SharedOwned<'_, T>, (Error, T)> {
         self.backend.allocate_shared(&self.ledger, value)
     }
@@ -128,9 +52,6 @@ impl PageRoot {
             ));
     }
 
-    pub fn bootstrap_size() -> usize {
-        std::mem::size_of::<Self>()
-    }
     pub fn new(limit: usize) -> Self {
         Self {
             ledger: Ledger::new(limit),
@@ -157,10 +78,6 @@ impl PageRoot {
         } else {
             self.ledger.reserve(amount)
         }
-    }
-
-    pub fn descriptor_size() -> usize {
-        std::mem::size_of::<PageDescriptor<'static>>()
     }
 
     pub fn charged(&self) -> usize {
@@ -193,16 +110,6 @@ impl PageRoot {
 
     pub(crate) fn backend(&self) -> &FallibleBackend {
         &self.backend
-    }
-
-    pub fn allocate_page(&self, layout: CheckedLayout) -> Result<Page<'_>, Error> {
-        let backing = self.backend.allocate(&self.ledger, layout)?;
-        let descriptor = self
-            .backend
-            .allocate_owned(&self.ledger, PageDescriptor { _backing: backing })?;
-        Ok(Page {
-            _descriptor: descriptor,
-        })
     }
 }
 
@@ -266,11 +173,6 @@ impl Charge<'_> {
     }
 }
 
-enum TransactionToken<'a> {
-    Reserved(Reservation<'a>),
-    Charged(Charge<'a>),
-}
-
 /// Hard-budget ledger: `limit` units, all tracked through `available`.
 pub struct Ledger {
     limit: usize,
@@ -307,6 +209,7 @@ impl Ledger {
         self.state.lock().unwrap().charged
     }
 
+    #[cfg(test)]
     pub fn reserved(&self) -> usize {
         self.state.lock().unwrap().reserved
     }
@@ -584,251 +487,11 @@ impl CreditBank {
     }
 }
 
-// Typestate transaction states (Discover / Prepare / Eligible / Claim /
-// Grant COMMIT / Accept / Execute / Operation COMMIT / Finalize). The empty
-// enums are uninhabited type markers; values of `Transaction<State>` are
-// constructed only inside this module, so the compiler enforces ordering.
-pub enum Prepared {}
-pub enum Granted {}
-pub enum OperationCommitted {}
-
-pub struct Transaction<'a, State> {
-    token: TransactionToken<'a>,
-    _marker: std::marker::PhantomData<State>,
-}
-
-impl<'a> Transaction<'a, Prepared> {
-    /// Prepare: fallible capacity acquisition. Returns `None` at the hard
-    /// limit with no state change. The reservation is uncommitted, dropping
-    /// it rolls back.
-    pub fn prepare(ledger: &'a Ledger, amount: usize) -> Option<Self> {
-        let reservation = ledger.reserve(amount)?;
-        Some(Self {
-            token: TransactionToken::Reserved(reservation),
-            _marker: std::marker::PhantomData,
-        })
-    }
-
-    /// Grant commit: `R -> A`. Consumes the uncommitted reservation; after
-    /// this point capacity is committed and cannot be rolled back by abort.
-    pub fn grant(self) -> Transaction<'a, Granted> {
-        let charge = match self.token {
-            TransactionToken::Reserved(reservation) => reservation.commit(),
-            TransactionToken::Charged(charge) => charge,
-        };
-        Transaction {
-            token: TransactionToken::Charged(charge),
-            _marker: std::marker::PhantomData,
-        }
-    }
-}
-
-impl<'a> Transaction<'a, Granted> {
-    /// Operation commit: publishes the logical outcome. Allocates nothing,
-    /// calls no user code, performs no fallible work.
-    pub fn operation_commit(self) -> Transaction<'a, OperationCommitted> {
-        Transaction {
-            token: self.token,
-            _marker: std::marker::PhantomData,
-        }
-    }
-}
-
-impl Transaction<'_, OperationCommitted> {
-    /// Finalize / release: returns the charge to `U`.
-    pub fn finalize(self) {
-        drop(self);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[cfg(not(miri))]
-    #[test]
-    fn finalize_before_operation_commit_does_not_compile() {
-        use std::{fs, process::Command};
-        let root = env!("CARGO_MANIFEST_DIR");
-        let dir = std::env::temp_dir().join(format!("pace-typestate-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("main.rs");
-        fs::write(
-            &source,
-            format!(
-                r#"
-            #![allow(dead_code)]
-            #[path = "{root}/src/backend.rs"] mod backend;
-            #[path = "{root}/src/error.rs"] mod error;
-            #[path = "{root}/src/layout.rs"] mod layout;
-            #[path = "{root}/src/resource.rs"] mod resource;
-            use error::Error;
-            use layout::CheckedLayout;
-            fn main() {{
-                let ledger = resource::Ledger::new(1);
-                resource::Transaction::prepare(&ledger, 1).unwrap().grant().finalize();
-            }}
-        "#
-            ),
-        )
-        .unwrap();
-        let output = Command::new("rustc")
-            .args(["--edition=2024", "--crate-type=lib"])
-            .arg(&source)
-            .arg("-o")
-            .arg(dir.join("out.rlib"))
-            .output()
-            .unwrap();
-        assert!(!output.status.success(), "premature finalize compiled");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("no method named `finalize`"),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        fs::remove_file(source).unwrap();
-        fs::remove_dir(dir).unwrap();
-    }
-
-    #[test]
-    fn batch_limit_counts_existing_and_staged_capacity() {
-        let layout = CheckedLayout::from_size_align(64, 8).unwrap();
-        let page = layout.padded_size() + PageRoot::descriptor_size();
-        let entry = std::mem::size_of::<RegistryEntry<'_>>();
-        let one = page + entry;
-        let total = 3 * one;
-        for limit in [total - 1, total, total + 1] {
-            let root = PageRoot::new(limit);
-            let mut registry = Registry::new(&root);
-            registry.insert(layout).unwrap();
-            let result = registry.insert_batch(&[layout, layout]);
-            if limit < total {
-                assert!(matches!(result, Err(Error::LimitExceeded { .. })));
-                assert_eq!(
-                    (registry.len(), root.charged(), root.outstanding()),
-                    (1, one, one)
-                );
-                assert_eq!(root.backend.calls(), 8);
-                assert_eq!(root.backend.stats().peak, total - entry);
-            } else {
-                assert!(result.is_ok());
-                assert_eq!(
-                    (registry.len(), root.charged(), root.outstanding()),
-                    (3, total, total)
-                );
-                assert_eq!(root.backend.calls(), 9);
-                assert_eq!(root.backend.stats().peak, total);
-            }
-            drop(registry);
-            assert_eq!((root.charged(), root.outstanding()), (0, 0));
-        }
-    }
-
-    #[test]
-    fn batch_growth_rolls_back_every_acquisition_and_preserves_existing_page() {
-        let layout = CheckedLayout::from_size_align(64, 8).unwrap();
-        for failure in 4..=9 {
-            let root = PageRoot::new(8192);
-            let mut registry = Registry::new(&root);
-            registry.insert(layout).unwrap();
-            let before = (root.charged(), root.outstanding(), registry.len());
-            root.backend
-                .set_schedule(crate::backend::FailSchedule::FailNth(failure));
-            assert!(registry.insert_batch(&[layout, layout]).is_err());
-            assert_eq!((root.charged(), root.outstanding(), registry.len()), before);
-            assert_eq!(root.backend.calls(), failure);
-            let page = layout.padded_size() + PageRoot::descriptor_size();
-            let entry = std::mem::size_of::<RegistryEntry<'_>>();
-            let acquired = failure - 4;
-            let expected_peak = before.0
-                + (acquired / 3) * (page + entry)
-                + match acquired % 3 {
-                    0 => 0,
-                    1 => layout.padded_size(),
-                    _ => page,
-                };
-            assert_eq!(root.backend.stats().peak, expected_peak);
-            registry.insert(layout).unwrap();
-            assert_eq!(registry.len(), 2);
-            drop(registry);
-            assert_eq!((root.charged(), root.outstanding()), (0, 0));
-        }
-    }
-
-    #[test]
-    fn registry_growth_failure_preserves_existing_page_and_capacity() {
-        let layout = CheckedLayout::from_size_align(64, 8).unwrap();
-        for failure in 4..=6 {
-            let root = PageRoot::new(8192);
-            let mut registry = Registry::new(&root);
-            registry.insert(layout).unwrap();
-            let before = (root.charged(), root.outstanding(), registry.len());
-            root.backend
-                .set_schedule(crate::backend::FailSchedule::FailNth(failure));
-            assert!(registry.insert(layout).is_err());
-            assert_eq!((root.charged(), root.outstanding(), registry.len()), before);
-        }
-    }
-
-    #[test]
-    fn root_reports_inline_bootstrap_size() {
-        assert_eq!(PageRoot::bootstrap_size(), std::mem::size_of::<PageRoot>());
-    }
-
-    #[test]
-    fn registry_entry_and_page_obey_actual_layout_limit() {
-        let layout = CheckedLayout::from_size_align(64, 8).unwrap();
-        let total = layout.padded_size()
-            + PageRoot::descriptor_size()
-            + std::mem::size_of::<RegistryEntry<'_>>();
-        for limit in [total - 1, total, total + 1] {
-            let root = PageRoot::new(limit);
-            let mut registry = Registry::new(&root);
-            assert_eq!(registry.insert(layout).is_ok(), limit >= total);
-            assert_eq!(root.charged(), if limit >= total { total } else { 0 });
-            assert_eq!(root.outstanding(), root.charged());
-            assert!(root.backend.stats().peak <= limit);
-            if limit >= total {
-                assert_eq!(root.backend.stats().peak, total);
-            }
-            drop(registry);
-            assert_eq!((root.charged(), root.outstanding()), (0, 0));
-        }
-    }
-
-    #[test]
-    fn page_descriptor_and_backing_obey_actual_layout_limit() {
-        let payload = crate::CheckedLayout::from_size_align(4000, 16).unwrap();
-        let total = PageRoot::descriptor_size() + payload.padded_size();
-        for limit in [total - 1, total, total + 1] {
-            let root = PageRoot::new(limit);
-            let result = root.allocate_page(payload);
-            if limit < total {
-                assert!(result.is_err());
-                assert_eq!(root.charged(), 0);
-                assert_eq!(root.outstanding(), 0);
-            } else {
-                let page = result.unwrap();
-                assert_eq!(root.charged(), total);
-                assert_eq!(root.outstanding(), total);
-                drop(page);
-                assert_eq!(root.charged(), 0);
-                assert_eq!(root.outstanding(), 0);
-            }
-        }
-    }
-
-    #[test]
-    fn page_acquisition_failure_releases_all_new_capacity() {
-        let payload = crate::CheckedLayout::from_size_align(4000, 16).unwrap();
-        for failure in 1..=2 {
-            let root = PageRoot::new(8192);
-            root.backend
-                .set_schedule(crate::backend::FailSchedule::FailNth(failure));
-            assert!(root.allocate_page(payload).is_err());
-            assert_eq!((root.charged(), root.outstanding()), (0, 0));
-        }
-    }
-
     #[test]
     fn reserve_rolls_back_on_drop_and_charge_releases() {
         let ledger = Ledger::new(16);
@@ -867,46 +530,9 @@ mod tests {
     }
 
     #[test]
-    fn prepare_rollback_grant_commit_and_finalize() {
-        let ledger = Ledger::new(1024);
-        let prepared = Transaction::prepare(&ledger, 256).unwrap();
-        assert_eq!(ledger.available(), 768);
-        drop(prepared); // uncommitted: rolled back
-        assert_eq!(ledger.available(), 1024);
-
-        let granted = Transaction::prepare(&ledger, 256).unwrap().grant();
-        assert_eq!(ledger.available(), 768); // committed: not rolled back
-        granted.operation_commit().finalize();
-        assert_eq!(ledger.available(), 1024);
-    }
-
-    #[test]
     fn zero_amount_reserve_succeeds_without_charge() {
         let ledger = Ledger::new(10);
         let _r = ledger.reserve(0).unwrap();
-        assert_eq!(ledger.available(), 10);
-    }
-
-    #[test]
-    fn grant_keeps_capacity_until_drop_and_releases_once() {
-        let ledger = Ledger::new(10);
-        let granted = Transaction::prepare(&ledger, 7).unwrap().grant();
-        assert_eq!(ledger.available(), 3);
-        assert!(ledger.reserve(4).is_none());
-        drop(granted);
-        assert_eq!(ledger.available(), 10);
-        drop(ledger.reserve(10).unwrap());
-        assert_eq!(ledger.available(), 10);
-    }
-
-    #[test]
-    fn prepared_transaction_rolls_back_during_unwind() {
-        let ledger = Ledger::new(10);
-        let result = std::panic::catch_unwind(|| {
-            let _prepared = Transaction::prepare(&ledger, 7).unwrap();
-            panic!("abort");
-        });
-        assert!(result.is_err());
         assert_eq!(ledger.available(), 10);
     }
 

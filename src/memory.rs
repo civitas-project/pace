@@ -264,16 +264,8 @@ impl MemoryPool {
         self.warm_count
     }
 
-    pub(crate) fn page_size(&self) -> usize {
-        self.page_size
-    }
-
     pub(crate) fn page_count(&self) -> usize {
         self.pages.len()
-    }
-
-    pub(crate) fn max_alignment(&self) -> usize {
-        self.max_alignment
     }
 
     fn head_mut(&mut self, kind: PageKind) -> &mut Option<SlotKey> {
@@ -472,6 +464,33 @@ impl MemoryPool {
         let page = self.pages.get_mut(page_slot).unwrap().get_mut();
         let was_empty = page.core.occupied_count() == 0;
         let ext = page.core.allocate(root, size, align)?;
+        let ptr = page.core.slot_ptr(ext.offset, size, align);
+        if was_empty {
+            self.warm_count = self.warm_count.saturating_sub(1);
+        }
+        self.refresh_available(page_slot);
+        Ok(ExtentLocation {
+            page_slot,
+            key: ext.key,
+            offset: ext.offset,
+            len: ext.len,
+            ptr,
+        })
+    }
+
+    fn allocate_on_page_at(
+        &mut self,
+        root: &PageRoot,
+        page_slot: SlotKey,
+        aligned_start: usize,
+        size: usize,
+        align: usize,
+    ) -> Result<ExtentLocation, Error> {
+        let page = self.pages.get_mut(page_slot).unwrap().get_mut();
+        let was_empty = page.core.occupied_count() == 0;
+        let ext = page
+            .core
+            .allocate_at_offset(root, aligned_start, size, align)?;
         let ptr = page.core.slot_ptr(ext.offset, size, align);
         if was_empty {
             self.warm_count = self.warm_count.saturating_sub(1);
@@ -738,7 +757,16 @@ impl MemoryPool {
             None => false,
         };
         if should_try_same_page {
-            match self.allocate_on_page(root, src.page_slot, size, align) {
+            // B05: for compaction (`!allow_new_page`), allocate exactly in
+            // the probed lowest-offset extent instead of an unconstrained
+            // best-fit pick that could land at or above `src.offset`.
+            let allocated = if allow_new_page {
+                self.allocate_on_page(root, src.page_slot, size, align)
+            } else {
+                let off = same_page_fit.expect("probed fit above");
+                self.allocate_on_page_at(root, src.page_slot, off, size, align)
+            };
+            match allocated {
                 Ok(dst) => {
                     if let Err(error) = Self::validate_disjoint_move(src, dst) {
                         self.release(root, dst)?;

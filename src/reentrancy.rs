@@ -94,6 +94,27 @@ pub(crate) fn holds_slot(instance: InstanceId, slot: SlotKey) -> bool {
     THREAD_LEASES.with(|t| t.borrow().holds(instance.raw(), slot))
 }
 
+/// Snapshot of this thread's tracked object leases for one instance:
+/// `(slot, is_write)` entries plus whether untracked (overflow) leases
+/// exist. Used to prove that a blocking nested acquisition cannot
+/// self-block transitively through another request's effects.
+pub(crate) fn held_entries(
+    instance: InstanceId,
+) -> ([Option<(SlotKey, bool)>; MAX_THREAD_LEASES], bool) {
+    THREAD_LEASES.with(|t| {
+        let tracker = t.borrow();
+        let mut out = [None; MAX_THREAD_LEASES];
+        for (i, entry) in tracker.entries.iter().enumerate() {
+            if let Some(e) = entry
+                && e.instance == instance.raw()
+            {
+                out[i] = Some((e.slot, e.is_write));
+            }
+        }
+        (out, tracker.overflow != 0)
+    })
+}
+
 pub(crate) fn holds_batch(id: RequestId) -> bool {
     THREAD_LEASES.with(|t| {
         let tracker = t.borrow();

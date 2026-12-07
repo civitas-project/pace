@@ -1,3 +1,7 @@
 [toolchain]
-channel = "stable"
+# Qualified toolchain (see Cargo.toml rust-version and CI). Pin the exact
+# version so local fmt/clippy/test runs match CI instead of drifting with
+# whatever `stable` currently resolves to.
+channel = "1.100.1"
 profile = "minimal"
+components = ["rustfmt", "clippy"]
