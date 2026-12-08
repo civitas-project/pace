@@ -72,11 +72,22 @@ impl PageRoot {
         shard_hint: usize,
         amount: usize,
     ) -> Option<Reservation<'_>> {
-        if self.credits.shard_balance(shard_hint) > 0 || self.ledger.credits() > 0 {
+        let use_credits = self.credits.shard_balance(shard_hint) > 0 || self.ledger.credits() > 0;
+        #[cfg(test)]
+        test_pause_after_credit_path_selection(use_credits);
+        // B11: the sampled path can go stale before reserving (a
+        // concurrent refill moves U into credits after a direct-path
+        // selection, or a drain returns credits to U after selection).
+        // Total capacity U+C+R+A is conserved either way, so fall back
+        // to the other path exactly once instead of spuriously failing.
+        let via_credits = || {
             self.credits
                 .reserve_via_credits(&self.ledger, shard_hint, amount, 0)
+        };
+        if use_credits {
+            via_credits().or_else(|| self.ledger.reserve(amount))
         } else {
-            self.ledger.reserve(amount)
+            self.ledger.reserve(amount).or_else(via_credits)
         }
     }
 
@@ -488,6 +499,30 @@ impl CreditBank {
 }
 
 #[cfg(test)]
+static CREDIT_PATH_PAUSE_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static CREDIT_PATH_PAUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static CREDIT_PATH_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// B11 test hook: pauses the direct-path thread after it sampled
+/// "no credits" and before it reserves, so a test can move `U` into
+/// credits concurrently. One-shot.
+#[cfg(test)]
+fn test_pause_after_credit_path_selection(use_credits: bool) {
+    use std::sync::atomic::Ordering;
+    if !use_credits && CREDIT_PATH_PAUSE_ARMED.swap(false, Ordering::SeqCst) {
+        CREDIT_PATH_PAUSED.store(true, Ordering::SeqCst);
+        while !CREDIT_PATH_RELEASE.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -874,5 +909,48 @@ mod tests {
             ),
             (4096, 0, 0, 0)
         );
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn reserve_budget_direct_selection_survives_concurrent_credit_refill() {
+        // B11 schedule: A samples no credits and selects the direct
+        // path, pauses; B moves 600 of U into shard credits; A must
+        // still reserve 600 (total capacity never changed).
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc;
+        let root = std::sync::Arc::new(PageRoot::new(1000));
+        CREDIT_PATH_PAUSE_ARMED.store(true, Ordering::SeqCst);
+        CREDIT_PATH_PAUSED.store(false, Ordering::SeqCst);
+        CREDIT_PATH_RELEASE.store(false, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        let a_root = root.clone();
+        let a = std::thread::spawn(move || {
+            let got = a_root.reserve_budget(0, 600).is_some();
+            tx.send(got).unwrap();
+        });
+        for _ in 0..10_000_000 {
+            if CREDIT_PATH_PAUSED.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(CREDIT_PATH_PAUSED.load(Ordering::SeqCst), "A must pause");
+        assert_eq!(root.credits_bank().refill_shard(root.ledger(), 0, 600), 600);
+        CREDIT_PATH_RELEASE.store(true, Ordering::SeqCst);
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("A must finish reserve_budget");
+        a.join().unwrap();
+        assert!(got, "direct-path reserve must fall back to credits");
+        let snap = (
+            root.ledger().available(),
+            root.ledger().credits(),
+            root.ledger().reserved(),
+            root.ledger().charged(),
+        );
+        assert_eq!(snap.2, 0);
+        assert_eq!(snap.3, 0);
+        assert_eq!(snap.0 + snap.1 + snap.2 + snap.3, 1000);
     }
 }

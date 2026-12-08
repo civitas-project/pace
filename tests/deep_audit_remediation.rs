@@ -212,6 +212,147 @@ fn b02_child_scenario() {
     assert_eq!(pace.close_poll(), Ok(()));
 }
 
+/// F10: serial compaction on one fragmented page must move the object
+/// at offset 192 into the lower 128-byte hole (mutating the exact
+/// allocation back to unconstrained best-fit makes this RED via
+/// `moved_objects == 0`), preserve every value, and be stable on repeat.
+#[test]
+fn f10_local_serial_compact_moves_into_lower_hole_and_is_stable() {
+    let pace = pace::LocalPace::new(Config::new(256 * 1024).with_page_size(512)).unwrap();
+    let a = pace.insert_movable([1u8; 128]).unwrap();
+    let b = pace.insert_movable([2u8; 64]).unwrap();
+    let obj = pace.insert_movable([7u8; 32]).unwrap();
+    let c = pace.insert_movable([3u8; 32]).unwrap();
+    let x = pace.insert_movable([4u8; 32]).unwrap();
+    let fill = pace.insert_movable([5u8; 224]).unwrap();
+    pace.destroy(a).unwrap();
+    pace.destroy(x).unwrap();
+
+    let report = pace.compact().unwrap();
+    assert!(
+        report.moved_objects >= 1,
+        "object must move into the lower hole: {report:?}"
+    );
+    assert_eq!(pace.with_read(obj, |v| *v).unwrap(), [7u8; 32]);
+    assert_eq!(pace.with_read(b, |v| *v).unwrap(), [2u8; 64]);
+    assert_eq!(pace.with_read(c, |v| *v).unwrap(), [3u8; 32]);
+    assert_eq!(pace.with_read(fill, |v| *v).unwrap(), [5u8; 224]);
+
+    let report2 = pace.compact().unwrap();
+    assert_eq!(report2.moved_objects, 0, "second compact must be stable");
+    assert_eq!(pace.with_read(obj, |v| *v).unwrap(), [7u8; 32]);
+
+    pace.destroy(b).unwrap();
+    pace.destroy(obj).unwrap();
+    pace.destroy(c).unwrap();
+    pace.destroy(fill).unwrap();
+    pace.try_close().unwrap();
+}
+
+/// F10 (parallel planner): same fragmented-page fixture through
+/// `compact_parallel`; values and handles survive, repeat is stable.
+#[test]
+fn f10_shared_parallel_compact_moves_into_lower_hole_and_is_stable() {
+    let pace = Arc::new(SharedPace::new(Config::new(256 * 1024).with_page_size(512)).unwrap());
+    let a = pace.insert_movable([1u8; 128]).unwrap();
+    let b = pace.insert_movable([2u8; 64]).unwrap();
+    let obj = pace.insert_movable([7u8; 32]).unwrap();
+    let c = pace.insert_movable([3u8; 32]).unwrap();
+    let x = pace.insert_movable([4u8; 32]).unwrap();
+    let fill = pace.insert_movable([5u8; 224]).unwrap();
+    pace.destroy(a).unwrap();
+    pace.destroy(x).unwrap();
+
+    let report = pace.compact_parallel(2).unwrap();
+    assert!(
+        report.moved_objects >= 1,
+        "object must move into the lower hole: {report:?}"
+    );
+    assert_eq!(pace.with_read(obj, |v| *v).unwrap(), [7u8; 32]);
+    assert_eq!(pace.with_read(b, |v| *v).unwrap(), [2u8; 64]);
+    assert_eq!(pace.with_read(c, |v| *v).unwrap(), [3u8; 32]);
+    assert_eq!(pace.with_read(fill, |v| *v).unwrap(), [5u8; 224]);
+
+    let report2 = pace.compact_parallel(2).unwrap();
+    assert_eq!(report2.moved_objects, 0, "second compact must be stable");
+
+    pace.destroy(b).unwrap();
+    pace.destroy(obj).unwrap();
+    pace.destroy(c).unwrap();
+    pace.destroy(fill).unwrap();
+    // Worker batch completion is asynchronous; poll briefly.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match pace.close_poll() {
+            Ok(()) => break,
+            Err(Error::IncompleteClose) if Instant::now() < deadline => {
+                std::thread::yield_now();
+            }
+            other => panic!("close_poll failed: {other:?}"),
+        }
+    }
+}
+
+/// B06: two 512B pages each holding a 320B anchor plus a 32B shuttle
+/// that fits only in the other page's remainder. Serial compaction
+/// must be stable: the shuttle must not ping-pong between pages on
+/// every call (no page is ever reclaimed by this fixture).
+#[test]
+fn b06_serial_compact_does_not_churn_shuttle_between_pages() {
+    let pace = pace::LocalPace::new(Config::new(256 * 1024).with_page_size(512)).unwrap();
+    let a1 = pace.insert_movable([1u8; 320]).unwrap();
+    let a2 = pace.insert_movable([2u8; 320]).unwrap();
+    let shuttle = pace.insert_movable([7u8; 32]).unwrap();
+
+    let mut moved = Vec::new();
+    for _ in 0..5 {
+        moved.push(pace.compact().unwrap().moved_objects);
+    }
+    assert_eq!(pace.with_read(a1, |v| *v).unwrap(), [1u8; 320]);
+    assert_eq!(pace.with_read(a2, |v| *v).unwrap(), [2u8; 320]);
+    assert_eq!(pace.with_read(shuttle, |v| *v).unwrap(), [7u8; 32]);
+    assert!(
+        moved[1..].iter().all(|&m| m == 0),
+        "compaction must stabilize, got moved per call: {moved:?}"
+    );
+
+    pace.destroy(a1).unwrap();
+    pace.destroy(a2).unwrap();
+    pace.destroy(shuttle).unwrap();
+    pace.try_close().unwrap();
+
+    // Parallel planner stages through the same relocation target, so
+    // the monotone objective must stabilize it too.
+    let pace = std::sync::Arc::new(
+        pace::SharedPace::new(Config::new(256 * 1024).with_page_size(512)).unwrap(),
+    );
+    let a1 = pace.insert_movable([1u8; 320]).unwrap();
+    let a2 = pace.insert_movable([2u8; 320]).unwrap();
+    let shuttle = pace.insert_movable([7u8; 32]).unwrap();
+    let mut moved = Vec::new();
+    for _ in 0..5 {
+        moved.push(pace.compact_parallel(2).unwrap().moved_objects);
+    }
+    assert_eq!(pace.with_read(shuttle, |v| *v).unwrap(), [7u8; 32]);
+    assert!(
+        moved[1..].iter().all(|&m| m == 0),
+        "parallel compaction must stabilize, got: {moved:?}"
+    );
+    pace.destroy(a1).unwrap();
+    pace.destroy(a2).unwrap();
+    pace.destroy(shuttle).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match pace.close_poll() {
+            Ok(()) => break,
+            Err(pace::Error::IncompleteClose) if std::time::Instant::now() < deadline => {
+                std::thread::yield_now();
+            }
+            other => panic!("close_poll failed: {other:?}"),
+        }
+    }
+}
+
 /// Re-run `test_name` in a child process under a watchdog deadline so a
 /// reintroduced deadlock fails by timeout instead of hanging CI.
 fn run_watchdogged(test_name: &str, env_key: &str) {
@@ -349,5 +490,218 @@ fn b02c_two_hop_predecessor_chain_is_rejected() {
     run_watchdogged(
         "b02c_two_hop_predecessor_chain_is_rejected",
         "PACE_B02C_CHILD",
+    );
+}
+
+// ---- Follow-up audit (PACE_DEEP_AUDIT_FOLLOWUPS.md) F01-F04 ----
+
+/// F01: an Accepted deferred read owned by this thread is invisible to a
+/// permission-only proof. A -> ry (queue, Y write vs read) -> rx (semantic
+/// dep) -> A's own accepted-read lease on X. Must Conflict, not park.
+fn f01_child_scenario() {
+    let pace = Arc::new(SharedPace::new(Config::new(1024 * 1024)).unwrap());
+    let x = pace.insert(1u64).unwrap();
+    let y = pace.insert(2u64).unwrap();
+    let rx = pace.submit_read(x).unwrap();
+    let held = pace.try_accept_read(rx, x).unwrap();
+    let ry = pace.submit_read_after(y, rx, true).unwrap();
+
+    let result = pace.write(y);
+    assert_eq!(
+        result.map(|lease| *lease),
+        Err(Error::Conflict),
+        "write behind a request depending on my accepted read must be rejected"
+    );
+
+    drop(held);
+    assert_eq!(pace.poll_request(ry).unwrap(), RequestStatus::Granted);
+    let lease = pace.try_accept_read(ry, y).unwrap();
+    drop(lease);
+    assert_eq!(pace.diagnostics().live_requests, 0);
+    pace.retire_request(rx).unwrap();
+    pace.retire_request(ry).unwrap();
+    pace.destroy(x).unwrap();
+    pace.destroy(y).unwrap();
+    assert_eq!(pace.close_poll(), Ok(()));
+}
+
+#[test]
+fn f01_accepted_read_owner_blocks_transitive_wait() {
+    if std::env::var_os("PACE_F01_CHILD").is_some() {
+        f01_child_scenario();
+        return;
+    }
+    run_watchdogged(
+        "f01_accepted_read_owner_blocks_transitive_wait",
+        "PACE_F01_CHILD",
+    );
+}
+
+/// F02: partially released batch (read holder remains) must be visible
+/// transitively through a stream transaction predecessor.
+fn f02_child_scenario() {
+    use pace::{ReadAccess, WriteAccess};
+    let pace = Arc::new(SharedPace::new(Config::new(1024 * 1024)).unwrap());
+    let x = pace.insert(10i64).unwrap();
+    let y = pace.insert(20i64).unwrap();
+    let sid = pace.create_stream().unwrap();
+    pace.stream_append(sid, b"zz").unwrap();
+
+    let (read_x, write_y) = pace.borrow_many((ReadAccess(x), WriteAccess(y))).unwrap();
+    drop(write_y);
+
+    let pace_t = Arc::clone(&pace);
+    let t_thread =
+        std::thread::spawn(move || pace_t.tx_delta_and_stream_overwrite(y, 1, sid, 0, b"a"));
+    wait_for_live_requests(&pace, 2);
+
+    let mut buf = [0u8; 1];
+    let nested = pace.stream_read(sid, 0, &mut buf);
+    assert_eq!(
+        nested,
+        Err(Error::Conflict),
+        "stream read behind tx behind my partially released batch must be rejected"
+    );
+
+    drop(read_x);
+    assert_eq!(t_thread.join().unwrap(), Ok(21));
+    let mut all = [0u8; 2];
+    pace.stream_read(sid, 0, &mut all).unwrap();
+    assert_eq!(&all, b"az");
+    assert_eq!(pace.diagnostics().live_requests, 0);
+    pace.stream_close(sid).unwrap();
+    pace.destroy(x).unwrap();
+    pace.destroy(y).unwrap();
+    assert_eq!(pace.close_poll(), Ok(()));
+}
+
+#[test]
+fn f02_partially_released_batch_owner_blocks_transitive_wait() {
+    if std::env::var_os("PACE_F02_CHILD").is_some() {
+        f02_child_scenario();
+        return;
+    }
+    run_watchdogged(
+        "f02_partially_released_batch_owner_blocks_transitive_wait",
+        "PACE_F02_CHILD",
+    );
+}
+
+/// F03: a dependency edge added while A is parked behind ry must wake A
+/// to re-prove (A -> ry -> rx -> A's held X permission).
+fn f03_child_scenario() {
+    let pace = Arc::new(SharedPace::new(Config::new(1024 * 1024)).unwrap());
+    let x = pace.insert(1u64).unwrap();
+    let y = pace.insert(2u64).unwrap();
+    let held = pace.write(x).unwrap();
+    let rx = pace.submit_write(x).unwrap();
+    let ry = pace.submit_write(y).unwrap();
+
+    let pace_t = Arc::clone(&pace);
+    let t_thread = std::thread::spawn(move || {
+        wait_for_live_requests(&pace_t, 3);
+        pace_t.add_request_dependency(rx, ry, true)
+    });
+
+    let result = pace.read(y);
+    assert_eq!(
+        result.map(|lease| *lease),
+        Err(Error::Conflict),
+        "late dependency edge must invalidate the parked wait proof"
+    );
+    assert_eq!(t_thread.join().unwrap(), Ok(()));
+
+    drop(held);
+    assert_eq!(pace.poll_request(rx).unwrap(), RequestStatus::Granted);
+    let lx = pace.try_accept_write(rx, x).unwrap();
+    drop(lx);
+    assert_eq!(pace.poll_request(ry).unwrap(), RequestStatus::Granted);
+    let ly = pace.try_accept_write(ry, y).unwrap();
+    drop(ly);
+    assert_eq!(pace.diagnostics().live_requests, 0);
+    pace.retire_request(rx).unwrap();
+    pace.retire_request(ry).unwrap();
+    pace.destroy(x).unwrap();
+    pace.destroy(y).unwrap();
+    assert_eq!(pace.close_poll(), Ok(()));
+}
+
+#[test]
+fn f03_late_dependency_edge_wakes_parked_proof() {
+    if std::env::var_os("PACE_F03_CHILD").is_some() {
+        f03_child_scenario();
+        return;
+    }
+    run_watchdogged(
+        "f03_late_dependency_edge_wakes_parked_proof",
+        "PACE_F03_CHILD",
+    );
+}
+
+/// F04: a nonconflicting queue predecessor (read Y vs my read Y) must not
+/// be traversed; my real blocker is a third thread's write lease on Z,
+/// released independently. The nested batch must succeed.
+fn f04_child_scenario() {
+    use pace::{ReadAccess, WriteAccess};
+    use std::sync::mpsc;
+    let pace = Arc::new(SharedPace::new(Config::new(1024 * 1024)).unwrap());
+    let x = pace.insert(1u64).unwrap();
+    let y = pace.insert(2u64).unwrap();
+    let z = pace.insert(3u64).unwrap();
+
+    let held_x = pace.write(x).unwrap();
+
+    let pace_t1 = Arc::clone(&pace);
+    let t1 = std::thread::spawn(move || {
+        pace_t1
+            .borrow_many((WriteAccess(x), ReadAccess(y)))
+            .map(|(w, r)| (*w, *r))
+    });
+    wait_for_live_requests(&pace, 1);
+
+    let (acquired_tx, acquired_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let pace_t2 = Arc::clone(&pace);
+    let t2 = std::thread::spawn(move || {
+        let lease_z = pace_t2.write(z).unwrap();
+        acquired_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+        drop(lease_z);
+    });
+    acquired_rx.recv().unwrap();
+
+    let pace_helper = Arc::clone(&pace);
+    let helper = std::thread::spawn(move || {
+        wait_for_live_requests(&pace_helper, 2);
+        let _ = release_tx.send(());
+    });
+
+    let result = pace.borrow_many((ReadAccess(y), ReadAccess(z)));
+    assert!(
+        result.is_ok(),
+        "independent nested batch must not be falsely rejected with Conflict"
+    );
+    drop(result.unwrap());
+    helper.join().unwrap();
+    t2.join().unwrap();
+
+    drop(held_x);
+    assert_eq!(t1.join().unwrap(), Ok((1, 2)));
+    assert_eq!(pace.diagnostics().live_requests, 0);
+    pace.destroy(x).unwrap();
+    pace.destroy(y).unwrap();
+    pace.destroy(z).unwrap();
+    assert_eq!(pace.close_poll(), Ok(()));
+}
+
+#[test]
+fn f04_nonconflicting_predecessor_is_not_traversed() {
+    if std::env::var_os("PACE_F04_CHILD").is_some() {
+        f04_child_scenario();
+        return;
+    }
+    run_watchdogged(
+        "f04_nonconflicting_predecessor_is_not_traversed",
+        "PACE_F04_CHILD",
     );
 }

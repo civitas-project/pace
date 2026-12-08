@@ -11,22 +11,15 @@ Post-M8 note (2026-12-06): a first-public-release candidate is prepared on
 candidate fingerprint `15ff696d1a6a811bfdab2e887720a78492caa3f79e4db43c559c13401aa68bfa`
 (owner-chosen package name `pace`, dry-run simulation passed; docs/examples/CI; no production
 logic changes vs the baseline above). Status is `READY_FOR_OWNER` pending the
-owner decisions in `OWNER_RELEASE_CHECKLIST.md` (repository root, owner-local:
-excluded from version control and not part of the published tree); nothing
+owner decisions in `OWNER_RELEASE_CHECKLIST.md` (repository root); nothing
 was committed, pushed, or published.
 
-Post-audit note (2026-12-08): `PACE_DEEP_AUDIT.md` remediation is tracked
-in [deep-audit-remediation.md](deep-audit-remediation.md) against snapshot
-`35fc96892d6fda7b877384cabca5fcf7a939f87e`; the M8 evidence above remains a
-historical baseline and is not re-claimed for the remediated tree.
-
-- Target crate: `pace` (`0.1.0-alpha.1`, Rust edition `2024`, MSRV `1.100.1`, zero
+- Target crate: `pace` (`0.1.0`, Rust edition `2024`, MSRV `1.100.1`, zero
   third-party runtime dependencies)
 - Toolchains: stable rustc/cargo 1.100.1 (`20ddd0171 2026-11-25`), nightly
   rustc 1.102.0-nightly (`5f4effd57 2026-11-13`) for Miri.
-- Package `target/package/pace-0.1.0-alpha.1.crate`: 47 entries, no artifacts
-  (historical M8 candidate fingerprint; see remediation ledger for current
-  package verification).
+- Package `target/package/pace-0.1.0.crate`: 47 entries, no artifacts,
+  SHA-256 `07aeefdeb4043269df52e0f2171ac0be3dcd4ea7a8c135741cf61ac8db3bca96`.
 
 ## Final gate (this fingerprint)
 

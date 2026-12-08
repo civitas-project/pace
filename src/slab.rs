@@ -622,6 +622,49 @@ impl<T> SlotTable<T> {
         }
     }
 
+    /// Short-circuiting existence check over live slots (F08):
+    /// stops at the first match instead of scanning the whole table.
+    pub(crate) fn any(&self, f: &mut impl FnMut(SlotKey, &T) -> bool) -> bool {
+        fn walk<T>(
+            node: &Node<T>,
+            base_idx: usize,
+            level: usize,
+            f: &mut impl FnMut(SlotKey, &T) -> bool,
+        ) -> bool {
+            match node {
+                Node::Leaf(leaf) => {
+                    for (i, slot) in leaf.get().slots.iter().enumerate() {
+                        if let Some(value) = &slot.value
+                            && f(
+                                SlotKey {
+                                    index: base_idx + i,
+                                    generation: slot.generation,
+                                },
+                                value,
+                            )
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                }
+                Node::Branch(branch) => {
+                    for (i, child) in branch.get().children.iter().enumerate() {
+                        if let Some(child) = child
+                            && walk(child, base_idx + (i << (level * SHIFT)), level - 1, f)
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                }
+            }
+        }
+        self.root
+            .as_ref()
+            .is_some_and(|root| walk(root, 0, self.depth, f))
+    }
+
     #[cfg(test)]
     pub(crate) fn for_each_mut(&mut self, f: &mut impl FnMut(SlotKey, &mut T)) {
         fn walk<T>(

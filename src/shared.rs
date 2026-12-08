@@ -22,8 +22,8 @@ use std::thread;
 use crate::Error;
 use crate::admission::AdmissionGate;
 use crate::coordination::{
-    CoordEngine, DepSpec, Effect, EffectAccess, EffectTarget, GRANT_LANES, GrantNotifications,
-    MAX_REQ_EFFECTS, RequestId, RequestStatus,
+    CoordEngine, DepSpec, DependencyOutcome, Effect, EffectAccess, EffectTarget, GRANT_LANES,
+    GrantNotifications, MAX_REQ_EFFECTS, RequestId, RequestStatus,
 };
 use crate::dependency::MAX_GROUP_DESTROY;
 use crate::identity::{Instance, InstanceId};
@@ -1059,7 +1059,13 @@ impl SharedPace {
         if held.iter().all(Option::is_none) {
             return false;
         }
-        coord.waits_on_held(req_id, &held)
+        // Fail closed when the proof budget is exhausted: this thread
+        // holds leases, so parking without a completed proof could
+        // deadlock. (Accepted-owner and footprint cycles are proven.)
+        !matches!(
+            coord.prove_waits(req_id, &held),
+            crate::coordination::WaitProof::NoCycle
+        )
     }
 
     /// Size in bytes of the inline root bootstrap (`SharedPace`), excluded from `L`.
@@ -1088,6 +1094,20 @@ impl SharedPace {
     }
 
     /// Returns a phase-aware recovery/retention diagnostic snapshot.
+    ///
+    /// The snapshot is exact for a healthy registry. If the
+    /// coordination registry lock is poisoned, `live_requests` reports
+    /// `0` (unknown is indistinguishable from none in this snapshot);
+    /// do not treat a zero count from a panicked/poisoned root as proof
+    /// that no requests are live.
+    ///
+    /// The snapshot is not linearizable across fields: directory
+    /// fields are read under the directory guard and `live_requests`
+    /// under the registry guard, while counters such as
+    /// `retained_charged_bytes` are sampled from atomics afterwards,
+    /// so fields may reflect slightly different instants. Treat the
+    /// result as a coherent-enough health snapshot, not a transactional
+    /// cross-field view.
     pub fn diagnostics(&self) -> RootDiagnostics {
         let dir = self.directory().read().unwrap_or_else(|e| e.into_inner());
         let coord_live = self.coord().lock().map_or(0, |c| c.live_request_count());
@@ -1217,6 +1237,12 @@ impl SharedPace {
 
     /// Submits an owned `Send + 'static` background task to the bounded
     /// cooperative worker pool.
+    ///
+    /// On error the closure is *not* run and is dropped exactly once
+    /// (ordinary Rust drop semantics for its captures, outside internal
+    /// locks); its pool backing reservation is released. There is no
+    /// ownership-returning variant: if the closure must survive a
+    /// failed submission, wrap the captures in an `Arc` beforehand.
     pub fn submit_job<F: FnOnce(&SharedPace) + Send + 'static>(
         self: &Arc<Self>,
         affinity_hint: usize,
@@ -1301,7 +1327,12 @@ impl SharedPace {
             handle: h,
             req_id: Some(req_id),
             retire_on_drop: true,
-            _reentry: Some(ReentryToken::record(self.instance(), h.slot, false)),
+            _reentry: Some(ReentryToken::record_request(
+                self.instance(),
+                h.slot,
+                false,
+                req_id,
+            )),
             _marker: PhantomData,
         })
     }
@@ -1341,7 +1372,12 @@ impl SharedPace {
             handle: h,
             req_id: Some(req_id),
             retire_on_drop: true,
-            _reentry: Some(ReentryToken::record(self.instance(), h.slot, false)),
+            _reentry: Some(ReentryToken::record_request(
+                self.instance(),
+                h.slot,
+                false,
+                req_id,
+            )),
             _marker: PhantomData,
         })
     }
@@ -1381,7 +1417,12 @@ impl SharedPace {
             req_id: Some(req_id),
             retire_on_drop: true,
             outcome: Ok(()),
-            _reentry: Some(ReentryToken::record(self.instance(), h.slot, true)),
+            _reentry: Some(ReentryToken::record_request(
+                self.instance(),
+                h.slot,
+                true,
+                req_id,
+            )),
             _marker: PhantomData,
         })
     }
@@ -1419,7 +1460,12 @@ impl SharedPace {
             req_id: Some(req_id),
             retire_on_drop: true,
             outcome: Ok(()),
-            _reentry: Some(ReentryToken::record(self.instance(), h.slot, true)),
+            _reentry: Some(ReentryToken::record_request(
+                self.instance(),
+                h.slot,
+                true,
+                req_id,
+            )),
             _marker: PhantomData,
         })
     }
@@ -1612,6 +1658,7 @@ impl SharedPace {
                 self.cleanup_abandoned_single(h.slot, req_id, is_write, &mut registry, Some(&dir));
                 drop(registry);
                 drop(dir);
+                self.service_release_events();
                 return Err(Error::Conflict);
             }
 
@@ -1902,6 +1949,7 @@ impl SharedPace {
                 clear_all(&mut coord, &dir);
                 drop(coord);
                 drop(dir);
+                self.service_release_events();
                 return Err(Error::Conflict);
             }
 
@@ -2032,7 +2080,7 @@ impl SharedPace {
         let _admit = self.admission().enter(thread_slot_hint())?;
         let dir = self.directory().read().map_err(|_| Error::Closed)?;
         let mut coord = self.coord().lock().map_err(|_| Error::Closed)?;
-        let events = coord.add_dependency_reconciling(
+        let outcome = coord.add_dependency_reconciling(
             self.root(),
             pred,
             succ,
@@ -2041,8 +2089,29 @@ impl SharedPace {
                 self.reconcile_object_queue(&dir, coord, slot);
             },
         )?;
+        let (events, inserted) = match outcome {
+            DependencyOutcome::Inserted => (None, true),
+            DependencyOutcome::NoOp => (None, false),
+            DependencyOutcome::Canceled(events) => (Some(events), false),
+        };
+        // F03: this edge can invalidate a proof a parked waiter already
+        // passed. Publish the lanes of succ and its transitive queue /
+        // semantic successors so those waiters wake and re-prove under
+        // the ticket epoch handshake (no lost wakeup between the proof,
+        // the ticket, and the condvar wait).
+        // G01: a no-op (predecessor already terminal) or a cancellation
+        // linked no edge, so no parked proof can be stale; only an
+        // inserted edge publishes successor lanes.
+        let lanes = if inserted {
+            coord.successor_lanes(succ)
+        } else {
+            0
+        };
         drop(coord);
         drop(dir);
+        if lanes != 0 {
+            self.coord().wait.publish_lanes(lanes, None);
+        }
         if let Some(events) = events {
             self.coord().wait.notify_grants(events);
             self.service_release_events();
@@ -2194,7 +2263,12 @@ impl SharedPace {
             handle: h,
             req_id: Some(id),
             retire_on_drop: false,
-            _reentry: Some(ReentryToken::record(self.instance(), h.slot, false)),
+            _reentry: Some(ReentryToken::record_request(
+                self.instance(),
+                h.slot,
+                false,
+                id,
+            )),
             _marker: PhantomData,
         })
     }
@@ -2242,7 +2316,12 @@ impl SharedPace {
             req_id: Some(id),
             retire_on_drop: false,
             outcome: Ok(()),
-            _reentry: Some(ReentryToken::record(self.instance(), h.slot, true)),
+            _reentry: Some(ReentryToken::record_request(
+                self.instance(),
+                h.slot,
+                true,
+                id,
+            )),
             _marker: PhantomData,
         })
     }
@@ -3027,6 +3106,7 @@ impl SharedPace {
                 drop(coord);
                 drop(dir);
                 self.coord().wait.notify_grants(events);
+                self.service_release_events();
                 return Err(Error::Conflict);
             }
             drop(dir);
@@ -3114,6 +3194,7 @@ impl SharedPace {
                 drop(coord);
                 drop(dir);
                 self.coord().wait.notify_grants(events);
+                self.service_release_events();
                 return Err(Error::Conflict);
             }
             drop(dir);
@@ -3178,6 +3259,7 @@ impl SharedPace {
                 drop(coord);
                 drop(dir);
                 self.coord().wait.notify_grants(events);
+                self.service_release_events();
                 return Err(Error::Conflict);
             }
             drop(dir);
@@ -3385,14 +3467,35 @@ impl SharedPace {
                         req_id: Some(req_id),
                         retire_on_drop: true,
                         outcome: Ok(()),
-                        _reentry: Some(ReentryToken::record(self.instance(), h.slot, true)),
+                        _reentry: Some(ReentryToken::record_request(
+                            self.instance(),
+                            h.slot,
+                            true,
+                            req_id,
+                        )),
                         _marker: PhantomData,
                     };
+                    // B14: a panic from `execute` (internal invariant
+                    // expect) previously unwound with the delta already
+                    // written, the request outcome still `Ok`, and the
+                    // lease dropping before `dir`. Catch it, restore
+                    // the old value, record failure, drop in order, and
+                    // only then resume the unwind.
+                    let old_value = *lease;
+                    let mut panic_payload = None;
                     let out = match (*lease).checked_add(delta) {
                         Some(next) => {
                             *lease = next;
-                            overwrite.execute();
-                            Ok(next)
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                overwrite.execute()
+                            })) {
+                                Ok(()) => Ok(next),
+                                Err(payload) => {
+                                    *lease = old_value;
+                                    panic_payload = Some(payload);
+                                    Err(Error::Quarantined)
+                                }
+                            }
                         }
                         None => Err(Error::LayoutInvalid {
                             detail: "checked i64 delta overflow",
@@ -3404,6 +3507,9 @@ impl SharedPace {
                     // Drop `dir` before `lease` drops (`release_write_lease` takes `dir.read()`).
                     drop(dir);
                     drop(lease);
+                    if let Some(payload) = panic_payload {
+                        std::panic::resume_unwind(payload);
+                    }
                     out
                 };
                 return res;
@@ -3414,6 +3520,7 @@ impl SharedPace {
                 self.cleanup_abandoned_single(h.slot, req_id, true, &mut coord, Some(&dir));
                 drop(coord);
                 drop(dir);
+                self.service_release_events();
                 return Err(Error::Conflict);
             }
             drop(dir);
@@ -5301,5 +5408,68 @@ mod cancellation_tests {
         }
         pace.retire_request(pred).unwrap();
         assert_eq!(pace.charged(), baseline);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn b14_panic_in_overwrite_execute_rolls_back_and_releases_directory() {
+        // B14: a panic inside Overwrite::execute (after the delta was
+        // written through the lease) must not record success, must
+        // restore the pre-tx value, must leave the stream untouched,
+        // and must release the directory so a queued writer proceeds.
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc;
+        let pace = std::sync::Arc::new(SharedPace::new(Config::new(256 * 1024)).unwrap());
+        let counter = pace.insert(10i64).unwrap();
+        let other = pace.insert(1i64).unwrap();
+        let sid = pace.create_stream().unwrap();
+        pace.stream_append(sid, b"abcd").unwrap();
+        crate::stream::OVERWRITE_COMPETITOR_READY.store(false, Ordering::SeqCst);
+
+        let (b_tx, b_rx) = mpsc::channel();
+        let pace_b = pace.clone();
+        let competitor = std::thread::spawn(move || {
+            crate::stream::OVERWRITE_COMPETITOR_READY.store(true, Ordering::SeqCst);
+            let r = pace_b.destroy(other);
+            b_tx.send(r.is_ok()).unwrap();
+        });
+
+        let (a_tx, a_rx) = mpsc::channel();
+        let pace_a = pace.clone();
+        let tx_thread = std::thread::spawn(move || {
+            crate::stream::OVERWRITE_TEST_PANIC.with(|c| c.set(true));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pace_a.tx_delta_and_stream_overwrite(counter, 5, sid, 0, b"ZZ")
+            }));
+            a_tx.send(r.is_err()).unwrap();
+        });
+
+        let panicked = a_rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("tx thread must finish (no directory deadlock on panic)");
+        assert!(panicked, "injected panic must propagate");
+        tx_thread.join().unwrap();
+        assert_eq!(pace.with_read(counter, |v| *v).unwrap(), 10);
+        let mut buf = [0u8; 4];
+        pace.stream_read(sid, 0, &mut buf).unwrap();
+        assert_eq!(&buf, b"abcd");
+        let competitor_ok = b_rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("queued directory writer must proceed after panic");
+        assert!(competitor_ok);
+        competitor.join().unwrap();
+
+        pace.destroy(counter).unwrap();
+        pace.stream_close(sid).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match pace.close_poll() {
+                Ok(()) => break,
+                Err(Error::IncompleteClose) if std::time::Instant::now() < deadline => {
+                    std::thread::yield_now();
+                }
+                other => panic!("close_poll failed: {other:?}"),
+            }
+        }
     }
 }

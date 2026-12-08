@@ -381,10 +381,23 @@ impl RawPage {
         self.occupied_count
     }
 
+    /// Existence of any free extent fitting `size`/`align`, via the
+    /// size index with pruning (F05). This is the ordinary allocation
+    /// page-discovery probe; it must not degrade into an in-order
+    /// offset walk. Existence only — no offset is promised.
+    pub(crate) fn has_fitting_extent(&self, size: usize, align: usize) -> bool {
+        if size == 0 || !align.is_power_of_two() || align > self.alignment {
+            return false;
+        }
+        let mut visits = 0;
+        Self::best_fit(&self.by_size, &self.pool, size, align, &mut visits).is_some()
+    }
+
     /// Lowest aligned start at which `size` fits in a free extent
     /// (B05): in-order over the offset index, first fitting free
     /// extent wins. This is intentionally *not* best-fit by size;
-    /// general allocation still uses `best_fit`.
+    /// general allocation still uses `best_fit`. Compaction-only:
+    /// ordinary page discovery uses `has_fitting_extent` (F05).
     pub(crate) fn lowest_fit_offset(&self, size: usize, align: usize) -> Option<usize> {
         if size == 0 || !align.is_power_of_two() || align > self.alignment {
             return None;
@@ -1313,6 +1326,117 @@ mod tests {
         assert_eq!(guard.core.lowest_fit_offset(32, 1), Some(0));
         drop(guard);
         drop((keep, obj, keep2, fill));
+    }
+
+    #[test]
+    fn allocate_at_offset_uses_exact_lower_extent() {
+        // F10: with holes (0,128) and (256,32), exact allocation at 0
+        // must land at offset 0 (not the tighter upper hole), split the
+        // hole, and release coalesces it back.
+        let root = PageRoot::new(2_000_000);
+        let page = PageAllocator::new(&root, 512, 16).unwrap();
+        let a = page.allocate(128, 8).unwrap();
+        let keep = page.allocate(64, 8).unwrap();
+        let obj = page.allocate(32, 8).unwrap();
+        let keep2 = page.allocate(32, 8).unwrap();
+        let x = page.allocate(32, 8).unwrap();
+        let fill = page.allocate(224, 8).unwrap();
+        drop(a);
+        drop(x);
+        let mut guard = page.state.get().lock().unwrap();
+        let ext = {
+            let gp_root = guard.root;
+            guard.core.allocate_at_offset(gp_root, 0, 32, 8)
+        }
+        .unwrap();
+        assert_eq!(ext.offset, 0);
+        assert_eq!(guard.core.lowest_fit_offset(32, 8), Some(32));
+        {
+            let gp_root = guard.root;
+            guard.core.release_key(gp_root, ext.key).unwrap();
+        }
+        assert_eq!(guard.core.lowest_fit_offset(32, 8), Some(0));
+        assert_eq!(guard.core.free_bytes(), 160);
+        drop(guard);
+        drop((keep, obj, keep2, fill));
+        drop(page);
+        assert_eq!((root.charged(), root.outstanding()), (0, 0));
+    }
+
+    #[test]
+    fn allocate_at_offset_failure_sweep_rolls_back_every_stage() {
+        // F10: failing every staging acquisition of allocate_at_offset
+        // leaves the extent indexes and the charge exactly unchanged.
+        macro_rules! setup {
+            ($root:ident, $page:ident, $owners:ident) => {
+                let $root = PageRoot::new(2_000_000);
+                let $page = PageAllocator::new(&$root, 512, 16).unwrap();
+                let a = $page.allocate(128, 8).unwrap();
+                let keep = $page.allocate(64, 8).unwrap();
+                let obj = $page.allocate(32, 8).unwrap();
+                let keep2 = $page.allocate(32, 8).unwrap();
+                let x = $page.allocate(32, 8).unwrap();
+                let fill = $page.allocate(224, 8).unwrap();
+                drop(a);
+                drop(x);
+                let $owners = vec![keep, obj, keep2, fill];
+            };
+        }
+        let delta = {
+            setup!(probe_root, probe_page, probe_owners);
+            let before_calls = probe_root.backend_calls();
+            {
+                let mut guard = probe_page.state.get().lock().unwrap();
+                {
+                    let gp_root = guard.root;
+                    guard.core.allocate_at_offset(gp_root, 0, 32, 8)
+                }
+                .unwrap();
+            }
+            let delta = probe_root.backend_calls() - before_calls;
+            drop(probe_owners);
+            drop(probe_page);
+            assert_eq!((probe_root.charged(), probe_root.outstanding()), (0, 0));
+            delta
+        };
+        assert!(delta >= 1, "exact allocation must stage acquisitions");
+
+        for failure in 1..=delta {
+            setup!(root, page, owners);
+            let snapshot = {
+                let guard = page.state.get().lock().unwrap();
+                (
+                    root.charged(),
+                    root.outstanding(),
+                    guard.core.free_bytes(),
+                    guard.core.lowest_fit_offset(32, 8),
+                    guard.core.largest_free_extent(),
+                )
+            };
+            root.fail_after(failure);
+            let result = {
+                let mut guard = page.state.get().lock().unwrap();
+                {
+                    let gp_root = guard.root;
+                    guard.core.allocate_at_offset(gp_root, 0, 32, 8)
+                }
+            };
+            assert_eq!(result.unwrap_err(), Error::BackendFailure);
+            let after = {
+                let guard = page.state.get().lock().unwrap();
+                (
+                    root.charged(),
+                    root.outstanding(),
+                    guard.core.free_bytes(),
+                    guard.core.lowest_fit_offset(32, 8),
+                    guard.core.largest_free_extent(),
+                )
+            };
+            assert_eq!(after, snapshot, "failure {failure} must roll back");
+            drop(owners);
+            drop(page);
+            assert_eq!((root.charged(), root.outstanding()), (0, 0));
+        }
     }
 
     fn check_invariants(page: &PageAllocator<'_>, size: usize) {
