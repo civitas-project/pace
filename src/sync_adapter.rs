@@ -10,6 +10,25 @@
 //! third-party runtime dependencies and the exact `std` primitives.
 //! Enabling it changes only which in-crate synchronization types are
 //! used; no public API type exposes either spelling.
+//!
+//! Fidelity audit (Shuttle mode vs production):
+//! - RwLock downgrade: emulated drop-then-reacquire (see
+//!   `downgrade_write_guard`); production uses the atomic downgrade.
+//! - `JoinHandle::is_finished`: always true in Shuttle mode, so
+//!   poll-style callers take their blocking join path there.
+//! - Recursive read acquisition by the same task: rejected by
+//!   Shuttle's RwLock, allowed by std when no writer is queued.
+//! - Panic propagation: a panic caught by `catch_unwind` inside a
+//!   Shuttle task is still reported as a task failure, so
+//!   panic-path behavior is covered by native/Miri suites only.
+//! - Thread identity and TLS follow the logical Shuttle thread via
+//!   this adapter (`thread::current`, `thread_local!`); the one pure
+//!   host query, `available_parallelism`, delegates to std in both
+//!   modes because it is sizing input, not a scheduling primitive.
+//! - Allocation still uses the host allocator; Shuttle tasks are
+//!   cooperatively scheduled, so uninstrumented allocation does not
+//!   introduce unscheduled interleavings. Production code uses no
+//!   wall-clock deadlines on modeled paths.
 
 // The adapter surface spans both modes and all targets (unit tests in
 // std mode use items production paths do not), so an item can be

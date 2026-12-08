@@ -52,14 +52,8 @@ jobs:
         run: |
           rustup toolchain install 1.100.1 --profile minimal --no-self-update
           rustup default 1.100.1
-      - name: Install cargo-nextest 0.9.152 (pinned, checksum-verified)
-        run: |
-          cd /tmp
-          curl -sL -o nextest.tar.gz https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz
-          curl -sL -o cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz.sha256 https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.sha256
-          sha256sum -c cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz.sha256
-          tar -xzf nextest.tar.gz -C "$HOME/.cargo/bin" cargo-nextest
-          cargo nextest --version
+      - name: Install cargo-nextest (pinned, checksum-verified)
+        run: bash scripts/install-nextest.sh
       - name: Fetch locked dependencies
         run: cargo fetch --locked
       - name: Native tests via cargo-nextest
@@ -69,7 +63,15 @@ jobs:
           cargo test --locked --offline --doc
           cargo test --locked --offline --examples
       - name: Shuttle smoke (deterministic concurrency, actual PACE paths)
+        timeout-minutes: 20
         run: cargo test --locked --features shuttle --test shuttle_concurrency
+      - name: Upload proptest regression seeds
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proptest-regressions-${{ github.event_name }}
+          path: tests/*.proptest-regressions
+          if-no-files-found: ignore
       - name: Upload nextest JUnit report
         if: always()
         uses: actions/upload-artifact@v4
@@ -79,9 +81,10 @@ jobs:
           if-no-files-found: ignore
 
   test-release:
-    # Qualification gate: pull requests only, so push events do not
-    # run the full native suite twice.
-    if: github.event_name == 'pull_request'
+    # Qualification gate: pull requests and the scheduled/manual
+    # deep runs, so push events do not run the full native suite
+    # twice.
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     needs: test-debug
     steps:
@@ -90,14 +93,8 @@ jobs:
         run: |
           rustup toolchain install 1.100.1 --profile minimal --no-self-update
           rustup default 1.100.1
-      - name: Install cargo-nextest 0.9.152 (pinned, checksum-verified)
-        run: |
-          cd /tmp
-          curl -sL -o nextest.tar.gz https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz
-          curl -sL -o cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz.sha256 https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.sha256
-          sha256sum -c cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz.sha256
-          tar -xzf nextest.tar.gz -C "$HOME/.cargo/bin" cargo-nextest
-          cargo nextest --version
+      - name: Install cargo-nextest (pinned, checksum-verified)
+        run: bash scripts/install-nextest.sh
       - name: Fetch locked dependencies
         run: cargo fetch --locked
       - name: Release tests via cargo-nextest
@@ -111,10 +108,11 @@ jobs:
           if-no-files-found: ignore
 
   package-smoke:
-    # Qualification gate for pull requests: the packaged crate must
+    # Qualification gate for pull requests and scheduled/manual
+    # deep runs: the packaged crate must
     # build standalone for an extracted consumer and keep a clean
     # default dependency graph (no test-only crates leak into it).
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -132,6 +130,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/consumer/src"
           tar -xzf target/package/pace-0.1.0-alpha.1.crate -C "$RUNNER_TEMP"
           CRATE_DIR="$RUNNER_TEMP/pace-0.1.0-alpha.1"
+          cargo check --all-features --offline --manifest-path "$CRATE_DIR/Cargo.toml"
           if cargo tree --edges normal --manifest-path "$CRATE_DIR/Cargo.toml" | grep -E "shuttle|proptest"; then
             echo "test-only dependency leaked into the default graph" >&2
             exit 1

@@ -2489,4 +2489,141 @@ mod tests {
         drop(page);
         assert_eq!((root.charged(), root.outstanding()), (0, 0));
     }
+
+    /// PT03: owner-visible allocator invariants over random
+    /// allocate/release sequences. The model does not replicate the
+    /// placement policy; it tracks live extents and checks only
+    /// conditions that must always hold: alignment, bounds,
+    /// disjointness, exact free-byte accounting, no charge change on
+    /// failed allocation, unique generational ids, and full
+    /// coalescing back to an empty page. The exact free-list shape
+    /// is covered by the oracle test above.
+    #[test]
+    fn proptest_allocator_model_invariants() {
+        use proptest::collection::vec as prop_vec;
+        use proptest::prelude::*;
+
+        const PAGE: usize = 1024;
+        let cases: u32 = match std::env::var("PACE_PROPTEST_CASES") {
+            Ok(raw) => raw
+                .parse()
+                .unwrap_or_else(|_| panic!("invalid PACE_PROPTEST_CASES={raw:?}")),
+            Err(_) => 64,
+        };
+        assert!(
+            (1..=100_000).contains(&cases),
+            "PACE_PROPTEST_CASES={cases}"
+        );
+        // In-process runner (no per-case fork timeout here; the
+        // process-level bound comes from the test runner). The
+        // fork+timeout path is exercised by the integration suite's
+        // proptest! tests.
+        let config = ProptestConfig {
+            cases,
+            max_shrink_iters: 4096,
+            ..ProptestConfig::default()
+        };
+
+        #[derive(Debug, Clone, Copy)]
+        enum Op {
+            Alloc(usize, u32),
+            Release(usize),
+        }
+        let sizes = [
+            0usize, 1, 3, 8, 16, 63, 64, 65, 128, 256, 512, 1024, 1025, 2048,
+        ];
+        let strat = prop_vec(
+            prop_oneof![
+                (0..sizes.len(), 0..=7u32).prop_map(|(si, e)| Op::Alloc(sizes[si], e)),
+                any::<usize>().prop_map(Op::Release),
+            ],
+            16..=64,
+        );
+
+        let mut runner = proptest::test_runner::TestRunner::new(config);
+        runner
+            .run(&strat, |ops| {
+                let root = PageRoot::new(4_000_000);
+                let page = PageAllocator::new(&root, PAGE, 64).unwrap();
+                struct Live<'a> {
+                    owner: ExtentOwner<'a>,
+                    key: Key,
+                    offset: usize,
+                    len: usize,
+                }
+                let mut live: Vec<Live<'_>> = Vec::new();
+                let mut history: Vec<u64> = Vec::new();
+
+                for op in ops {
+                    let op = if live.is_empty() && matches!(op, Op::Release(_)) {
+                        Op::Alloc(8, 3)
+                    } else {
+                        op
+                    };
+                    match op {
+                        Op::Alloc(size, align_exp) => {
+                            let align = 1usize << align_exp;
+                            let free_before = page.free_bytes();
+                            let charged_before = root.charged();
+                            match page.allocate(size, align) {
+                                Ok(owner) => {
+                                    let key = owner.key.expect("allocated owner has key");
+                                    let (offset, len) = {
+                                        let guard = page.state.get().lock().unwrap();
+                                        let rec = guard.core.pool.get(key.2).expect("record");
+                                        (rec.offset, rec.len)
+                                    };
+                                    assert_eq!(offset, owner.offset);
+                                    assert_eq!(offset % align, 0, "alignment violated");
+                                    assert!(offset + len <= PAGE, "extent out of bounds");
+                                    assert!(len >= size, "extent smaller than request");
+                                    for other in &live {
+                                        assert!(
+                                            offset + len <= other.offset
+                                                || other.offset + other.len <= offset,
+                                            "overlapping live extents"
+                                        );
+                                    }
+                                    assert!(!history.contains(&key.1.raw()), "extent id reused");
+                                    history.push(key.1.raw());
+                                    live.push(Live {
+                                        owner,
+                                        key,
+                                        offset,
+                                        len,
+                                    });
+                                    let used: usize = live.iter().map(|l| l.len).sum();
+                                    assert_eq!(page.free_bytes(), PAGE - used);
+                                }
+                                Err(_) => {
+                                    assert_eq!(page.free_bytes(), free_before);
+                                    assert_eq!(root.charged(), charged_before);
+                                }
+                            }
+                        }
+                        Op::Release(raw) => {
+                            let idx = raw % live.len();
+                            let entry = live.swap_remove(idx);
+                            assert_eq!(entry.key, entry.owner.key.unwrap());
+                            page.release(entry.owner).unwrap();
+                            let used: usize = live.iter().map(|l| l.len).sum();
+                            assert_eq!(page.free_bytes(), PAGE - used);
+                        }
+                    }
+                    check_invariants(&page, PAGE);
+                }
+
+                for entry in live.drain(..) {
+                    page.release(entry.owner).unwrap();
+                }
+                assert_eq!(page.free_bytes(), PAGE);
+                let whole = page.allocate(PAGE, 1).unwrap();
+                page.release(whole).unwrap();
+                check_invariants(&page, PAGE);
+                drop(page);
+                assert_eq!((root.charged(), root.outstanding()), (0, 0));
+                Ok(())
+            })
+            .unwrap();
+    }
 }

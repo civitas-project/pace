@@ -55,7 +55,9 @@ cargo test --locked --offline --examples
 ```
 
 Budgets are environment variables, set by CI per event and
-overridable locally:
+overridable locally. Invalid or zero values are hard errors, not
+fallbacks. The shuttle step budget is `PACE_SHUTTLE_MAX_STEPS`
+(scheduler steps per execution, default 1,000,000):
 
 | Event | `PACE_PROPTEST_CASES` | `PACE_SHUTTLE_ITERATIONS` | nextest profile |
 |---|---|---|---|
@@ -81,8 +83,10 @@ To replay a failure:
   when you fix the underlying issue.
 - Shuttle prints a failing schedule and seed. Replay one scenario
   with `PACE_SHUTTLE_REPLAY=<schedule> cargo test --features shuttle
-  --test shuttle_concurrency <name>`, or pin the seed with
-  `SHUTTLE_RANDOM_SEED=<seed>` for `check_random`.
+  --test shuttle_concurrency <name>`; this works for PCT failures
+  too because both schedulers share one runner. Or pin the seed
+  with `SHUTTLE_RANDOM_SEED=<seed>` for randomized runs. Never set
+  the replay variable in CI qualification steps.
 
 When adding coverage:
 
@@ -93,6 +97,10 @@ When adding coverage:
   rejection as a legal outcome; assert conservation and rollback
   instead of assuming capacity. Avoid precondition filtering that
   discards cases; compute valid ranges from the model at run time.
+  When the charged size matters, use fixed-size inline payloads
+  (see the `Payload` classes in that file): a `Vec` heap buffer is
+  outside the hard budget and its length does not vary the charged
+  extent. Keep `Vec<u8>` for stream models only.
 - Shuttle scenarios: add a scenario function plus a `#[test]`
   wrapper using `run_scenario` in `tests/shuttle_concurrency.rs`.
   Keep actor counts small (at most four scenario threads), bound
