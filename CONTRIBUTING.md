@@ -7,6 +7,11 @@ pins the stable channel for development; nightly is used only for Miri.
 Do not add runtime dependencies: the crate must stay dependency-free
 outside `std` (dev-only test infrastructure in `src/` test modules is
 existing practice; new dependencies need explicit justification).
+The current test-only exceptions are proptest (dev-dependency) and
+shuttle (optional dependency behind the off-by-default `shuttle`
+feature, reachable only from `src/sync_adapter.rs`); neither is in
+the default build's dependency graph. See "Verification
+infrastructure" below.
 
 ## Building and testing
 
@@ -26,6 +31,84 @@ deterministic interleaving tests or bounded models in the existing
 style, fault-injection sweeps for allocation paths, and Miri runs for
 the touched unsafe-adjacent code (`-Zmiri-ignore-leaks` only for the
 documented intentional-retention fixtures).
+
+## Verification infrastructure
+
+Three test-only tools sit alongside the existing suites. None of
+them changes runtime dependencies, the public API, or lock/memory
+ordering in the default build.
+
+| Tool | Role | Entry point |
+|---|---|---|
+| proptest | Operation-sequence properties checked against small independent reference models | `tests/proptest_model.rs` |
+| shuttle | Deterministic scheduling (randomized and PCT) over actual PACE paths | `tests/shuttle_concurrency.rs` |
+| cargo-nextest | Native test runner: process isolation, profiles, timeouts, JUnit | `.config/nextest.toml` |
+
+Run the suites with:
+
+```sh
+cargo fetch --locked        # once, to cache the new dev dependencies
+cargo nextest run --profile ci --locked
+cargo test --locked --features shuttle --test shuttle_concurrency
+cargo test --locked --offline --doc
+cargo test --locked --offline --examples
+```
+
+Budgets are environment variables, set by CI per event and
+overridable locally:
+
+| Event | `PACE_PROPTEST_CASES` | `PACE_SHUTTLE_ITERATIONS` | nextest profile |
+|---|---|---|---|
+| push | 64 (smoke) | 32 (smoke) | `ci` |
+| pull_request | 256 | 128 | `ci` (+ release run) |
+| schedule / manual | 512 (deep) | 512 (deep) | `deep` |
+
+Shuttle mode swaps the internal primitives through
+`src/sync_adapter.rs` (std by default, shuttle with
+`--features shuttle`). Run the shuttle suite only as shown above,
+with `cargo test` and only that test binary. Never run the whole
+suite or the lib unit tests with the feature enabled: those tests
+spawn real threads and would mix them with shuttle primitives the
+scheduler does not control. Miri stays a separate gate; shuttle
+finds schedule-dependent logic bugs at native speed but does not
+replace Miri's undefined-behavior checking.
+
+To replay a failure:
+
+- Proptest prints the failing case and persists it under
+  `proptest-regressions/`. Re-running the same test reproduces it;
+  the shrunk case is the minimal sequence. Keep the regression file
+  when you fix the underlying issue.
+- Shuttle prints a failing schedule and seed. Replay one scenario
+  with `PACE_SHUTTLE_REPLAY=<schedule> cargo test --features shuttle
+  --test shuttle_concurrency <name>`, or pin the seed with
+  `SHUTTLE_RANDOM_SEED=<seed>` for `check_random`.
+
+When adding coverage:
+
+- Properties: add a test in `tests/proptest_model.rs` with a simple
+  independent model (a `Vec`, a small edge table, a byte vector) and
+  assert invariants after every operation. Generate operation
+  sequences (16 to 64 ops), not single values. Treat budget
+  rejection as a legal outcome; assert conservation and rollback
+  instead of assuming capacity. Avoid precondition filtering that
+  discards cases; compute valid ranges from the model at run time.
+- Shuttle scenarios: add a scenario function plus a `#[test]`
+  wrapper using `run_scenario` in `tests/shuttle_concurrency.rs`.
+  Keep actor counts small (at most four scenario threads), bound
+  every poll loop, and avoid sleeps, wall-clock deadlines, and
+  `catch_unwind` panic paths inside tasks (shuttle reports any
+  caught panic as a task failure). Opposite-order cross-thread
+  nesting is outside the PACE contract and must not be asserted to
+  complete.
+
+Known fidelity limits of shuttle mode (RwLock downgrade emulation,
+`JoinHandle::is_finished`, recursive-read detection, caught panics)
+are listed in `docs/engineering/status.md`. CI wiring (pinned
+nextest 0.9.152 with checksum verification, fetched locked
+dependencies, JUnit artifacts, per-event budgets) lives in
+`.github/workflows/ci.yml`; do not duplicate it in a second
+pipeline.
 
 ## Conventions
 

@@ -6,8 +6,8 @@
 //! extent release, lease/quarantine retirement guards,
 //! and optional bounded warm retention with pressure-triggered trimming.
 
+use crate::sync_adapter::atomic::{AtomicUsize, Ordering};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::Error;
 use crate::backend::{RawOwned, StagedRawOwned};

@@ -4,7 +4,7 @@
 //! and generation IDs are distinct namespaces. IDs are issued monotonically;
 //! exhaustion retires rather than wraps.
 
-use std::sync::Mutex;
+use crate::sync_adapter::Mutex;
 
 /// Non-owning copyable instance key. `0` is the unset sentinel and is never
 /// issued by `Instance::issue`.

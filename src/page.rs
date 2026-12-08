@@ -8,12 +8,12 @@ use crate::resource::PageRoot;
 use crate::slab::{SlotKey, SlotTable, StagedSlots};
 use crate::{CheckedLayout, Error};
 
+#[cfg(test)]
+use crate::sync_adapter::Mutex;
 use std::cmp::Ordering;
 #[cfg(test)]
 use std::fmt;
 use std::ptr::NonNull;
-#[cfg(test)]
-use std::sync::Mutex;
 
 /// Canonical record key: instance + stable extent ID + canonical slot handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

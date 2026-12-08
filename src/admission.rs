@@ -6,7 +6,7 @@
 //! scanning slots. By `SeqCst` total ordering, an entrant that observed `Active`
 //! cannot be missed by the closer's quiescence check.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use crate::sync_adapter::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::Error;
 

@@ -1,0 +1,64 @@
+# cargo-nextest configuration for PACE.
+#
+# Pinned runner version: 0.9.152 (CI installs exactly this version;
+# local development should use the same to match filter/config
+# semantics). See CONTRIBUTING.md for the commands per profile.
+#
+# Profiles:
+#   default - local development (fail-fast for quick feedback)
+#   ci      - standard CI correctness gate (complete results, JUnit)
+#   deep    - scheduled/manual deep runs (larger slow timeouts for
+#             the bounded-model and long property suites)
+#
+# Automatic retries are disabled in every profile: a correctness
+# gate must report the first failure, never retry it into a pass.
+# Slow tests are terminated and failed after
+# `period * terminate-after` instead of hanging a runner forever;
+# that distinguishes "slow" from "deadlocked" under the watchdog
+# subprocess fixtures while still bounding CI time.
+
+[profile.default]
+retries = 0
+fail-fast = true
+slow-timeout = { period = "60s", terminate-after = 2 }
+
+[profile.ci]
+retries = 0
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 2 }
+
+[profile.ci.junit]
+path = "junit.xml"
+store-success-output = false
+store-failure-output = true
+report-skipped = "ignored"
+
+[profile.deep]
+retries = 0
+fail-fast = false
+slow-timeout = { period = "300s", terminate-after = 2 }
+
+[profile.deep.junit]
+path = "junit-deep.xml"
+store-success-output = false
+store-failure-output = true
+report-skipped = "ignored"
+
+# Long, thread-heavy integration binaries run with bounded
+# test-level parallelism so they do not oversubscribe the runner
+# (each is already internally parallel). This lives in every
+# profile because overrides are per-profile.
+[test-groups.heavy]
+max-threads = 2
+
+[[profile.default.overrides]]
+filter = "binary(coordination) | binary(deep_audit) | binary(parallel_execution) | binary(shared_coordination)"
+test-group = "heavy"
+
+[[profile.ci.overrides]]
+filter = "binary(coordination) | binary(deep_audit) | binary(parallel_execution) | binary(shared_coordination)"
+test-group = "heavy"
+
+[[profile.deep.overrides]]
+filter = "binary(coordination) | binary(deep_audit) | binary(parallel_execution) | binary(shared_coordination)"
+test-group = "heavy"

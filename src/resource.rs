@@ -8,7 +8,7 @@
 //! `Reservation` and `Charge` are non-`Copy` tokens; transitions are expressed
 //! with consumed owned values, not `Copy` state flags.
 
-use std::sync::Mutex;
+use crate::sync_adapter::Mutex;
 
 #[cfg(test)]
 use crate::Error;
@@ -349,10 +349,10 @@ pub(crate) const MAX_CREDIT_SHARDS: usize = 16;
 
 pub(crate) fn current_shard() -> usize {
     use std::hash::{Hash, Hasher};
-    thread_local! {
+    crate::sync_adapter::thread_local! {
         static SHARD: usize = {
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            std::thread::current().id().hash(&mut h);
+            crate::sync_adapter::thread::current().id().hash(&mut h);
             h.finish() as usize
         };
     }

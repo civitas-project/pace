@@ -9,15 +9,14 @@
 //! `compact`, `close`). `directory` is NEVER held across `Condvar::wait`, and
 //! is NEVER acquired while holding `coord`.
 
+use crate::sync_adapter::atomic::{AtomicBool, Ordering};
+use crate::sync_adapter::thread;
+use crate::sync_adapter::{Arc, Condvar, LockResult, Mutex, RwLock, RwLockWriteGuard};
 use std::any::TypeId;
 use std::fmt;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockWriteGuard};
-#[cfg(test)]
-use std::thread;
 
 use crate::Error;
 use crate::admission::AdmissionGate;
@@ -441,7 +440,7 @@ impl CoordRegistry {
         }
     }
 
-    fn lock(&self) -> std::sync::LockResult<RwLockWriteGuard<'_, CoordEngine>> {
+    fn lock(&self) -> LockResult<RwLockWriteGuard<'_, CoordEngine>> {
         self.engine.write()
     }
 }
@@ -484,7 +483,7 @@ impl<T: Send + Sync + fmt::Debug + 'static> fmt::Debug for SharedReadLease<'_, T
 
 impl<T: Send + Sync + 'static> Drop for SharedReadLease<'_, T> {
     fn drop(&mut self) {
-        let outcome = if std::thread::panicking() {
+        let outcome = if thread::panicking() {
             Err(Error::Quarantined)
         } else {
             Ok(())
@@ -514,7 +513,7 @@ impl<T: Send + Sync + fmt::Debug + 'static> fmt::Debug for SharedWriteLease<'_, 
 
 impl<T: Send + Sync + 'static> Drop for SharedWriteLease<'_, T> {
     fn drop(&mut self) {
-        if std::thread::panicking() && self.outcome.is_ok() {
+        if thread::panicking() && self.outcome.is_ok() {
             self.outcome = Err(Error::Quarantined);
         }
         self.pace
@@ -1570,7 +1569,7 @@ impl SharedPace {
         }
         coord.mark_request_handover(req_id);
         self.workers().request_scan();
-        let mut coord = RwLockWriteGuard::downgrade(coord);
+        let mut coord = crate::sync_adapter::downgrade_write_guard(coord, &self.coord().engine);
 
         #[cfg(test)]
         cancellation_tests::BEFORE_BLOCKING_GRANT.with(|hook| {
@@ -1700,7 +1699,7 @@ impl SharedPace {
             return Err(e);
         }
 
-        let coord = RwLockWriteGuard::downgrade(coord);
+        let coord = crate::sync_adapter::downgrade_write_guard(coord, &self.coord().engine);
         #[cfg(test)]
         cancellation_tests::BEFORE_TRY_GRANT.with(|hook| {
             if let Some(run) = hook.take() {
@@ -1849,7 +1848,7 @@ impl SharedPace {
         }
         coord.mark_request_handover(req_id);
         self.workers().request_scan();
-        let mut coord = RwLockWriteGuard::downgrade(coord);
+        let mut coord = crate::sync_adapter::downgrade_write_guard(coord, &self.coord().engine);
         #[cfg(test)]
         cancellation_tests::BEFORE_BLOCKING_GRANT.with(|hook| {
             if let Some(run) = hook.take() {
@@ -3069,7 +3068,7 @@ impl SharedPace {
 
         coord.mark_request_handover(req_id);
         self.workers().request_scan();
-        let mut coord = RwLockWriteGuard::downgrade(coord);
+        let mut coord = crate::sync_adapter::downgrade_write_guard(coord, &self.coord().engine);
         loop {
             if dir.phase != RootPhase::Active {
                 drop(coord);
@@ -3152,7 +3151,7 @@ impl SharedPace {
 
         coord.mark_request_handover(req_id);
         self.workers().request_scan();
-        let mut coord = RwLockWriteGuard::downgrade(coord);
+        let mut coord = crate::sync_adapter::downgrade_write_guard(coord, &self.coord().engine);
         loop {
             if dir.phase != RootPhase::Active {
                 drop(coord);
@@ -3393,7 +3392,7 @@ impl SharedPace {
 
         coord.mark_request_handover(req_id);
         self.workers().request_scan();
-        let mut coord = RwLockWriteGuard::downgrade(coord);
+        let mut coord = crate::sync_adapter::downgrade_write_guard(coord, &self.coord().engine);
         loop {
             if dir.phase != RootPhase::Active {
                 drop(coord);

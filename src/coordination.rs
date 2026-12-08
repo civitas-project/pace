@@ -5,8 +5,8 @@
 //! any failure rolls back cleanly. Grant, accept, commit,
 //! cancel, and release allocate nothing.
 
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use crate::sync_adapter::atomic::{AtomicBool, AtomicU16, Ordering};
+use crate::sync_adapter::{Mutex, MutexGuard, TryLockError};
 
 use crate::Error;
 use crate::backend::{RawOwned, StagedRawOwned};
@@ -1553,7 +1553,7 @@ impl CoordEngine {
                 .get();
             let mut claim = match target.leader.try_lock() {
                 Ok(claim) => claim,
-                Err(std::sync::TryLockError::WouldBlock) if wait => {
+                Err(TryLockError::WouldBlock) if wait => {
                     drop(claims);
                     #[cfg(test)]
                     BEFORE_CLAIM_WAIT.with(|hook| {
@@ -1565,7 +1565,7 @@ impl CoordEngine {
                     self.publish_claim_retry(binding.target_slot, wake_scanner);
                     return Ok(GrantOutcome::RetryClaims);
                 }
-                Err(std::sync::TryLockError::WouldBlock) => {
+                Err(TryLockError::WouldBlock) => {
                     drop(claims);
                     if matches!(combine, CombinePolicy::ScanPrepaid(_)) {
                         self.subscribe_claim_retry(binding.target_slot, wake_scanner);
@@ -1574,7 +1574,7 @@ impl CoordEngine {
                         binding.target_slot,
                     )));
                 }
-                Err(std::sync::TryLockError::Poisoned(_)) => return Err(Error::Closed),
+                Err(TryLockError::Poisoned(_)) => return Err(Error::Closed),
             };
             // At exhaustion this tenure has guarded authority only, without a fence.
             let generation = claim.generation.checked_add(1);

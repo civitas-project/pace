@@ -66,3 +66,98 @@ GREEN plus mutation RED and the coordination-level Miri fanout cover it).
 - Package owner metadata (license/repository) remains unset pending owner
   decision (`OPEN-G1` governance, does not block engineering completion);
   no commit or publish was performed.
+
+## Verification infrastructure snapshot (2026-12-08)
+
+Automated verification tooling was added on branch
+`feat/verification-infra` from `dev` at `6fd82fc` (merge of the deep-audit
+remediation, tree identical to `a721238`). Changes are uncommitted pending
+owner approval; nothing was pushed or published for this work. Historical
+evidence above is unchanged and does not describe the new tree.
+
+Tools (all test-only; the default build still has zero third-party
+runtime dependencies, confirmed by `cargo tree --edges normal` on the
+packaged crate):
+
+- proptest 1.12.0 as a dev-dependency: `tests/proptest_model.rs` holds
+  six model-based properties (ledger conservation and insert rollback,
+  stale-handle rejection across slot reuse, stream bytes against a
+  `Vec<u8>` model, object dependency graph against an edge table,
+  shared-root transaction atomicity, compaction preservation and
+  stability). Operation sequences of 16 to 64 steps; budgets are
+  64 cases (push), 256 (pull request), 512 (schedule/manual) via
+  `PACE_PROPTEST_CASES`. Shrinking and file persistence
+  (`proptest-regressions/`) are on by default.
+- shuttle 0.9.11 as an optional dependency behind the off-by-default
+  `shuttle` feature: `src/sync_adapter.rs` re-exports std primitives
+  normally and the shuttle equivalents when the feature is on, so
+  `tests/shuttle_concurrency.rs` runs actual PACE paths (leases,
+  deferred requests, reservations, compaction, worker jobs, nested
+  acquisition) under randomized scheduling and PCT (depth 2). Budgets
+  are 32 iterations (push), 128 (pull request), 512 (schedule/manual)
+  via `PACE_SHUTTLE_ITERATIONS`. Failing schedules replay with
+  `PACE_SHUTTLE_REPLAY=<schedule>` or `SHUTTLE_RANDOM_SEED`.
+- cargo-nextest 0.9.152 (pinned in CI with checksum verification;
+  locally the same version): `.config/nextest.toml` profiles
+  `default` (fail-fast), `ci` (complete results, JUnit to
+  `target/nextest/ci/junit.xml`), and `deep` (300 s slow period).
+  Retries are disabled in every profile. Long thread-heavy binaries
+  run in a `heavy` test group capped at 2 threads. Doctests and
+  examples stay on `cargo test` because nextest does not run them.
+
+Results measured on this machine (warm caches unless noted):
+
+| Check | Result |
+|---|---|
+| Baseline before changes (`cargo test`, same machine) | 346 passed + 12 ignored, 54.7 s wall including 12.8 s compile |
+| `cargo nextest run --profile ci` | 349 passed, 12 skipped (ignored), 16.2 s execution; inventory equals `cargo test` minus the 12 ignored fixtures and 3 doctests (verified by name diff) |
+| Warm `cargo test` on the final tree | 23.0 s wall vs 16.7 s nextest wall (process-per-test costs more total CPU; no correctness claim attached to the difference) |
+| `cargo nextest run --profile ci --release` (256 cases) | 349 passed; 145.7 s wall including release compile, 11.5 s execution |
+| Proptest 512 cases | 6 properties passed in 15.2 s |
+| Shuttle 32 iterations x 7 scenarios | passed in 8.4 s |
+| Shuttle 512 iterations x 7 scenarios | passed in 80.5 s (3584 executions) |
+| `cargo package` + extracted consumer | PASS; normal-dependency graph contains only `pace` |
+| fmt / clippy `-D warnings -D dead-code` (all targets, and shuttle target) | PASS |
+| Rustdoc with warnings denied, doctests, examples | PASS |
+| Targeted Miri subset (2 tests, normal leak check) | PASS |
+| Cold build of all test binaries (fresh target dir, incl. proptest tree) | 56.9 s wall; the pre-change zero-dependency tree had no cold measurement on a fresh target, so this is reported as an absolute cost, not a delta |
+
+Findings during integration, classified by reproduction:
+
+- Cross-thread nested write/read cycles (write `a`, then read `b`,
+  racing write `b`, then read `a`) deadlock. This was reproduced
+  natively (watchdog timeout) as well as under shuttle with a
+  replayable schedule. It is the documented contract
+  (`docs/concurrency.md`: cross-thread cycles involving locks you
+  hold yourself are outside the guarantee), so it is classified as
+  a scenario/model mismatch, not a production bug. The shuttle
+  scenario asserts completion only for one consistent lock order.
+- Shuttle mode fidelity gaps, all contained in the adapter and
+  documented at the call sites: `RwLockWriteGuard::downgrade` is
+  emulated as drop-then-reacquire (a writer may intervene at the
+  conversion point in shuttle schedules only);
+  `JoinHandle::is_finished` always reports true (callers take their
+  blocking join path); shuttle's `RwLock` rejects same-task
+  recursive read acquisition; a panic caught by `catch_unwind`
+  inside a task is reported as a task failure, so panic-path
+  behavior (for example the B14 overwrite rollback) remains covered
+  by native and Miri suites only. Production code paths in the
+  default build are byte-identical in behavior: every `std` mode
+  result above comes from the adapter re-exporting std.
+- Shuttle executions are serialized inside their test binary with a
+  host mutex because concurrent executions in one process interfered
+  (process-global shuttle state). Under nextest each test is its own
+  process, but the shuttle suite intentionally stays on
+  `cargo test --features shuttle --test shuttle_concurrency`.
+
+Deferred, unchanged from the audit cycles: bounded-model Miri and
+the targeted leak-checked Miri selection still run as before (the
+adapter compiles under Miri as a pure std re-export in the default
+build; a targeted 2-test subset was re-run for this snapshot
+(`prove_waits_detects_accepted_owner_through_dependency` and
+`tracker_exhaustion_fails_closed`, both PASS)). Panic-path
+and opposite-order nesting coverage stays native-only by contract.
+No production bug was found by the new tooling; no production code
+changed beyond the adapter conversion, the downgrade and
+`is_finished` helper call sites, one `ON_WORKER.with` form that is
+valid in both modes, and one clippy allow on the worker phase enum.

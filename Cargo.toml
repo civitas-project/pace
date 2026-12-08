@@ -31,11 +31,21 @@ include = [
     "/docs/release-process.md",
 ]
 
+[features]
+# Test-only: swap the internal synchronization adapter
+# (src/sync_adapter.rs) from std to Shuttle primitives. Never enabled
+# by default; production builds keep zero third-party dependencies.
+shuttle = ["dep:shuttle"]
+
 [dependencies]
+shuttle = { version = "0.9", optional = true }
 
 [[bench]]
 name = "pace_bench"
 harness = false
+
+[dev-dependencies]
+proptest = "1"
 
 [package.metadata.docs.rs]
 default-target = "x86_64-unknown-linux-gnu"

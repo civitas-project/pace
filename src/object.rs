@@ -4,14 +4,14 @@
 //! composition root: inline `PageRoot` bootstrap + `MemoryPool` + O(1)
 //! `SlotTable` object directory.
 
+use crate::sync_adapter::Mutex;
+use crate::sync_adapter::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::any::TypeId;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::Error;
 use crate::backend::{RawOwned, StagedRawOwned, dangling_aligned_ptr};
@@ -59,7 +59,7 @@ mod typed_bridge {
     pub(super) fn invoke_drop_catch_unwind(
         drop_fn: unsafe fn(NonNull<u8>),
         ptr: NonNull<u8>,
-    ) -> std::thread::Result<()> {
+    ) -> crate::sync_adapter::thread::Result<()> {
         // SAFETY: caller transitioned slot `Alive -> Destroying` with exclusive
         // ownership and calls `drop_fn` at most once outside internal locks.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {

@@ -112,6 +112,7 @@ mod resource;
 mod shared;
 mod slab;
 mod stream;
+mod sync_adapter;
 mod worker;
 
 pub use coordination::{RequestId, RequestStatus};

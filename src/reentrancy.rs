@@ -104,7 +104,7 @@ impl Tracker {
     }
 }
 
-thread_local! {
+crate::sync_adapter::thread_local! {
     static THREAD_LEASES: RefCell<Tracker> = const { RefCell::new(Tracker::new()) };
 }
 
@@ -163,7 +163,7 @@ pub(crate) fn overflowed() -> bool {
 }
 
 pub(crate) struct ReentryToken {
-    init_thread: std::thread::ThreadId,
+    init_thread: crate::sync_adapter::thread::ThreadId,
     slot_idx: Option<usize>,
 }
 
@@ -203,7 +203,7 @@ impl ReentryToken {
                 .push(instance.raw(), slot, is_write, owner_kind)
         });
         Self {
-            init_thread: std::thread::current().id(),
+            init_thread: crate::sync_adapter::thread::current().id(),
             slot_idx: idx,
         }
     }
@@ -211,7 +211,7 @@ impl ReentryToken {
 
 impl Drop for ReentryToken {
     fn drop(&mut self) {
-        if std::thread::current().id() == self.init_thread {
+        if crate::sync_adapter::thread::current().id() == self.init_thread {
             THREAD_LEASES.with(|t| {
                 let mut tracker = t.borrow_mut();
                 if let Some(idx) = self.slot_idx.take() {

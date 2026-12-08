@@ -6,7 +6,8 @@ on:
     branches: [main, dev, "feat/**"]
   workflow_dispatch:
   schedule:
-    # Weekly Miri/targeted-soak pass (see the miri job).
+    # Weekly deep pass: bounded-model Miri plus the deep
+    # Proptest/Shuttle budgets in the test jobs below.
     - cron: "17 4 * * 1"
 
 permissions:
@@ -18,6 +19,12 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Test budgets by event (see CONTRIBUTING.md): push = smoke,
+  # pull_request = qualification, schedule/manual = deep. A budget
+  # that cannot be met fails the step; nothing retries into a pass.
+  PACE_PROPTEST_CASES: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '512' || (github.event_name == 'pull_request' && '256' || '64') }}
+  PACE_SHUTTLE_ITERATIONS: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '512' || (github.event_name == 'pull_request' && '128' || '32') }}
+  NEXTEST_PROFILE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'deep' || 'ci' }}
 
 jobs:
   fmt-clippy-check:
@@ -28,6 +35,8 @@ jobs:
         run: |
           rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy --no-self-update
           rustup default 1.100.1
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
       - name: Format check
         run: cargo fmt --all --check
       - name: Check all targets
@@ -43,13 +52,36 @@ jobs:
         run: |
           rustup toolchain install 1.100.1 --profile minimal --no-self-update
           rustup default 1.100.1
-      - name: Debug tests, doctests and examples
+      - name: Install cargo-nextest 0.9.152 (pinned, checksum-verified)
         run: |
-          cargo test --locked --offline
+          cd /tmp
+          curl -sL -o nextest.tar.gz https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz
+          curl -sL -o cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz.sha256 https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.sha256
+          sha256sum -c cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz.sha256
+          tar -xzf nextest.tar.gz -C "$HOME/.cargo/bin" cargo-nextest
+          cargo nextest --version
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Native tests via cargo-nextest
+        run: cargo nextest run --profile "$NEXTEST_PROFILE" --locked
+      - name: Doctests and examples (not covered by nextest)
+        run: |
           cargo test --locked --offline --doc
           cargo test --locked --offline --examples
+      - name: Shuttle smoke (deterministic concurrency, actual PACE paths)
+        run: cargo test --locked --features shuttle --test shuttle_concurrency
+      - name: Upload nextest JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextest-junit-${{ github.event_name }}
+          path: target/nextest/*/junit*.xml
+          if-no-files-found: ignore
 
   test-release:
+    # Qualification gate: pull requests only, so push events do not
+    # run the full native suite twice.
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     needs: test-debug
     steps:
@@ -58,8 +90,76 @@ jobs:
         run: |
           rustup toolchain install 1.100.1 --profile minimal --no-self-update
           rustup default 1.100.1
-      - name: Release tests
-        run: cargo test --locked --offline --release
+      - name: Install cargo-nextest 0.9.152 (pinned, checksum-verified)
+        run: |
+          cd /tmp
+          curl -sL -o nextest.tar.gz https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz
+          curl -sL -o cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz.sha256 https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.sha256
+          sha256sum -c cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz.sha256
+          tar -xzf nextest.tar.gz -C "$HOME/.cargo/bin" cargo-nextest
+          cargo nextest --version
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Release tests via cargo-nextest
+        run: cargo nextest run --profile ci --release --locked
+      - name: Upload nextest JUnit report (release)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextest-junit-release
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+
+  package-smoke:
+    # Qualification gate for pull requests: the packaged crate must
+    # build standalone for an extracted consumer and keep a clean
+    # default dependency graph (no test-only crates leak into it).
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install qualified toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Package crate
+        run: cargo package --locked --offline
+      - name: Extracted-consumer smoke and dependency-graph check
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/consumer/src"
+          tar -xzf target/package/pace-0.1.0-alpha.1.crate -C "$RUNNER_TEMP"
+          CRATE_DIR="$RUNNER_TEMP/pace-0.1.0-alpha.1"
+          if cargo tree --edges normal --manifest-path "$CRATE_DIR/Cargo.toml" | grep -E "shuttle|proptest"; then
+            echo "test-only dependency leaked into the default graph" >&2
+            exit 1
+          fi
+          cat > "$RUNNER_TEMP/consumer/Cargo.toml" <<EOF
+          [package]
+          name = "consumer-smoke"
+          version = "0.0.0"
+          edition = "2021"
+
+          [dependencies]
+          pace = { path = "$CRATE_DIR" }
+          EOF
+          cat > "$RUNNER_TEMP/consumer/src/main.rs" <<'RS'
+          use pace::{Config, LocalPace};
+
+          fn main() -> Result<(), Box<dyn std::error::Error>> {
+              let pace = LocalPace::new(Config::new(256 * 1024))?;
+              let counter = pace.insert_movable(0i64)?;
+              pace.with_write_unpin(counter, |value| *value += 1)?;
+              assert_eq!(pace.with_read(counter, |value| *value)?, 1);
+              pace.destroy(counter)?;
+              pace.try_close()?;
+              println!("consumer-smoke-ok");
+              Ok(())
+          }
+          RS
+          cargo run --offline --manifest-path "$RUNNER_TEMP/consumer/Cargo.toml"
 
   docs:
     runs-on: ubuntu-latest
@@ -69,6 +169,8 @@ jobs:
         run: |
           rustup toolchain install 1.100.1 --profile minimal --no-self-update
           rustup default 1.100.1
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
       - name: Rustdoc with warnings denied
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -93,6 +195,8 @@ jobs:
           rustup component add miri rust-src --toolchain nightly
           rustc +nightly -Vv | head -4
           cargo +nightly miri --version
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
       - name: Clean targeted Miri tests (normal leak check)
         run: |
           cargo +nightly miri test --locked --offline --lib -- \

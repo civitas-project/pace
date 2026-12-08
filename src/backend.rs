@@ -15,14 +15,14 @@
 //! `Drop`, and zero-size layouts never call the backend allocator. No raw
 //! pointer escapes the module; `Allocation` is the only handle.
 
+use crate::sync_adapter::Mutex;
+#[cfg(test)]
+use crate::sync_adapter::atomic::{AtomicUsize, Ordering, fence};
 use std::alloc::{self, Layout};
 use std::marker::PhantomData;
 #[cfg(test)]
 use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
-use std::sync::Mutex;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering, fence};
 
 use crate::error::Error;
 use crate::layout::CheckedLayout;

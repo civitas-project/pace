@@ -4,9 +4,9 @@
 //! jobs and closures. Idle workers park with only `Weak<SharedPace>`;
 //! the inline registry holds the standard thread handles used to wake them.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::thread::{self, JoinHandle, ThreadId};
+use crate::sync_adapter::atomic::{AtomicUsize, Ordering};
+use crate::sync_adapter::thread::{self, JoinHandle, ThreadId};
+use crate::sync_adapter::{Arc, Condvar, Mutex, Weak};
 
 use crate::Error;
 use crate::backend::{RawJob, RawOwned, StagedRawOwned};
@@ -41,13 +41,16 @@ struct JobQueueState {
 
 const MAX_WORKERS: usize = 16;
 
-thread_local! {
+crate::sync_adapter::thread_local! {
     static ON_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
 type StartupGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
+// Shuttle's ThreadId is larger than std's, which trips
+// large_enum_variant in shuttle-mode clippy only.
+#[allow(clippy::large_enum_variant)]
 enum Phase {
     Dormant,
     Starting,
@@ -105,9 +108,9 @@ pub(crate) struct WorkerPool {
     #[cfg(test)]
     scan_handover_gate: Mutex<Option<StartupGate>>,
     #[cfg(test)]
-    idle_observer: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    idle_observer: Mutex<Option<crate::sync_adapter::mpsc::Sender<()>>>,
     #[cfg(test)]
-    shutdown_wait_observer: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    shutdown_wait_observer: Mutex<Option<crate::sync_adapter::mpsc::Sender<()>>>,
     #[cfg(test)]
     joiner_exit_gate: Mutex<Option<StartupGate>>,
 }
@@ -394,7 +397,7 @@ impl WorkerPool {
             Phase::Stopped => {
                 if q.poll_joiner
                     .as_ref()
-                    .is_some_and(|joiner| !joiner.is_finished())
+                    .is_some_and(|joiner| !thread::join_handle_is_finished(joiner))
                 {
                     return Ok(false);
                 }
@@ -517,7 +520,7 @@ impl WorkerPool {
 }
 
 fn worker_loop(worker_id: usize, num_workers: usize, role: WorkerRole, weak: Weak<SharedPace>) {
-    ON_WORKER.set(true);
+    ON_WORKER.with(|c| c.set(true));
     loop {
         let Some(pace) = weak.upgrade() else {
             return;
