@@ -116,8 +116,6 @@ pub(crate) struct StreamDescriptor {
     head: Option<SlotKey>,
     tail: Option<SlotKey>,
     len: usize,
-    mapping_version: u64,
-    active_ranges: usize,
 }
 
 pub(crate) struct Overwrite<'a> {
@@ -127,8 +125,28 @@ pub(crate) struct Overwrite<'a> {
     src: &'a [u8],
 }
 
+#[cfg(test)]
+thread_local! {
+    /// B14 test hook: when set on this thread, `Overwrite::execute`
+    /// panics (after signalling via `OVERWRITE_COMPETITOR_READY`).
+    pub(crate) static OVERWRITE_TEST_PANIC: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) static OVERWRITE_COMPETITOR_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 impl Overwrite<'_> {
     pub(crate) fn execute(self) {
+        #[cfg(test)]
+        if OVERWRITE_TEST_PANIC.with(|c| c.get()) {
+            OVERWRITE_TEST_PANIC.with(|c| c.set(false));
+            while !OVERWRITE_COMPETITOR_READY.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            panic!("B14 injected overwrite panic");
+        }
         let mut cursor = self.head;
         let mut skip = self.offset;
         let mut remaining = self.src;
@@ -169,16 +187,6 @@ impl StreamEngine {
         self.streams.len()
     }
 
-    pub(crate) fn has_active_streams(&self) -> bool {
-        let mut active = false;
-        self.streams.for_each(&mut |_, desc| {
-            if desc.get().active_ranges > 0 {
-                active = true;
-            }
-        });
-        active
-    }
-
     fn validate_stream(
         &self,
         instance: InstanceId,
@@ -208,8 +216,6 @@ impl StreamEngine {
                 head: None,
                 tail: None,
                 len: 0,
-                mapping_version: 1,
-                active_ranges: 0,
             },
         )
         .map_err(|(e, _)| e)?;
@@ -221,10 +227,6 @@ impl StreamEngine {
 
     pub(crate) fn stream_len(&self, instance: InstanceId, id: StreamId) -> Result<usize, Error> {
         Ok(self.validate_stream(instance, id)?.len)
-    }
-
-    pub(crate) fn mapping_version(&self, instance: InstanceId, id: StreamId) -> Result<u64, Error> {
-        Ok(self.validate_stream(instance, id)?.mapping_version)
     }
 
     /// Reads exact `dst.len()` bytes starting at `offset` into `dst`.
@@ -465,7 +467,6 @@ impl StreamEngine {
             desc.tail = prev_slot;
         }
         desc.len = cur_len + src.len();
-        desc.mapping_version = desc.mapping_version.wrapping_add(1);
         Ok(())
     }
 
@@ -628,7 +629,6 @@ impl StreamEngine {
 
         let desc = self.streams.get_mut(desc_slot).unwrap().get_mut();
         desc.len = cur_len + src.len();
-        desc.mapping_version = desc.mapping_version.wrapping_add(1);
         Ok(())
     }
 
@@ -712,7 +712,6 @@ impl StreamEngine {
 
         let desc = self.streams.get_mut(id.slot).unwrap().get_mut();
         desc.len = cur_len - len;
-        desc.mapping_version = desc.mapping_version.wrapping_add(1);
         if self.segments.len() == 0 {
             self.segments.teardown(root);
         }
@@ -817,7 +816,6 @@ impl StreamEngine {
             desc.tail = prev_slot;
         }
         desc.len = new_len;
-        desc.mapping_version = desc.mapping_version.wrapping_add(1);
         Ok(())
     }
 
@@ -829,9 +827,6 @@ impl StreamEngine {
     ) -> Result<(), Error> {
         let head = {
             let desc = self.validate_stream(instance, id)?;
-            if desc.active_ranges > 0 {
-                return Err(Error::Conflict);
-            }
             desc.head
         };
         let mut cur = head;
@@ -960,10 +955,17 @@ mod tests {
             (root, engine, inst, ids)
         }
         fn probe_delta(n: usize) -> usize {
-            let (root, mut engine, inst, _) = fixture(n);
+            let (root, mut engine, inst, ids) = fixture(n);
             let before = root.backend_calls();
-            engine.create_stream(&root, inst).unwrap();
-            root.backend_calls() - before
+            let created = engine.create_stream(&root, inst).unwrap();
+            let delta = root.backend_calls() - before;
+            // H01 teardown: close everything so nothing is retained.
+            engine.close_stream(&root, inst, created).unwrap();
+            for &id in &ids {
+                engine.close_stream(&root, inst, id).unwrap();
+            }
+            assert_eq!((root.charged(), root.outstanding()), (0, 0));
+            delta
         }
 
         for n in [0usize, 8, 64] {
@@ -988,6 +990,11 @@ mod tests {
                 }
                 let created = engine.create_stream(&root, inst).unwrap();
                 assert_eq!(engine.stream_len(inst, created).unwrap(), 0);
+                engine.close_stream(&root, inst, created).unwrap();
+                for &id in &ids {
+                    engine.close_stream(&root, inst, id).unwrap();
+                }
+                assert_eq!((root.charged(), root.outstanding()), (0, 0));
             }
         }
 
@@ -996,8 +1003,11 @@ mod tests {
             let (root, mut engine, inst, ids) = fixture(1);
             engine.close_stream(&root, inst, ids[0]).unwrap();
             let before = root.backend_calls();
-            engine.create_stream(&root, inst).unwrap();
-            root.backend_calls() - before
+            let created = engine.create_stream(&root, inst).unwrap();
+            let delta = root.backend_calls() - before;
+            engine.close_stream(&root, inst, created).unwrap();
+            assert_eq!((root.charged(), root.outstanding()), (0, 0));
+            delta
         };
         for step in 1..=delta {
             let (root, mut engine, inst, ids) = fixture(1);
@@ -1013,6 +1023,8 @@ mod tests {
             let created = engine.create_stream(&root, inst).unwrap();
             assert_ne!(created, ids[0]);
             assert_eq!(engine.stream_len(inst, created).unwrap(), 0);
+            engine.close_stream(&root, inst, created).unwrap();
+            assert_eq!((root.charged(), root.outstanding()), (0, 0));
         }
     }
 
@@ -1053,7 +1065,10 @@ mod tests {
             let (root, mut engine, inst, sid, _) = fixture();
             let before = root.backend_calls();
             engine.append(&root, inst, sid, &payload).unwrap();
-            root.backend_calls() - before
+            let delta = root.backend_calls() - before;
+            engine.close_stream(&root, inst, sid).unwrap();
+            assert_eq!((root.charged(), root.outstanding()), (0, 0));
+            delta
         };
         for step in 1..=append_delta {
             let (root, mut engine, inst, sid, oracle) = fixture();
@@ -1074,6 +1089,8 @@ mod tests {
             let mut expected = oracle.clone();
             expected.extend_from_slice(&payload);
             assert_eq!(read_all(&engine, inst, sid, expected.len()), expected);
+            engine.close_stream(&root, inst, sid).unwrap();
+            assert_eq!((root.charged(), root.outstanding()), (0, 0));
         }
 
         // Resize grow.
@@ -1083,7 +1100,10 @@ mod tests {
             engine
                 .resize(&root, inst, sid, oracle.len() + 500, 0x55)
                 .unwrap();
-            root.backend_calls() - before
+            let delta = root.backend_calls() - before;
+            engine.close_stream(&root, inst, sid).unwrap();
+            assert_eq!((root.charged(), root.outstanding()), (0, 0));
+            delta
         };
         for step in 1..=resize_delta {
             let (root, mut engine, inst, sid, oracle) = fixture();
@@ -1106,6 +1126,8 @@ mod tests {
             let mut expected = oracle.clone();
             expected.resize(oracle.len() + 500, 0x55);
             assert_eq!(read_all(&engine, inst, sid, expected.len()), expected);
+            engine.close_stream(&root, inst, sid).unwrap();
+            assert_eq!((root.charged(), root.outstanding()), (0, 0));
         }
 
         // Insert where the segment table crosses a leaf boundary
@@ -1133,7 +1155,10 @@ mod tests {
             let (root, mut engine, inst, sid, _) = segment_fixture();
             let before = root.backend_calls();
             engine.insert(&root, inst, sid, 100, &[7u8; 50]).unwrap();
-            root.backend_calls() - before
+            let delta = root.backend_calls() - before;
+            engine.close_stream(&root, inst, sid).unwrap();
+            assert_eq!((root.charged(), root.outstanding()), (0, 0));
+            delta
         };
         for step in 1..=insert_delta {
             let (root, mut engine, inst, sid, oracle) = segment_fixture();
@@ -1154,6 +1179,8 @@ mod tests {
             let mut expected = oracle.clone();
             expected.splice(100..100, [7u8; 50].iter().copied());
             assert_eq!(read_all(&engine, inst, sid, expected.len()), expected);
+            engine.close_stream(&root, inst, sid).unwrap();
+            assert_eq!((root.charged(), root.outstanding()), (0, 0));
         }
     }
 }

@@ -18,10 +18,15 @@ held slot with a queued writer, self-conflicting `borrow_many`,
 self-targeting transaction or stream wait, destructive calls on the
 held object, returns `Error::Conflict` immediately instead of
 deadlocking. The same protection applies inside closures and
-destructors running on a lease-holding thread. When the per-thread
-lease tracker overflows (more than 32 untracked leases), every blocking
-nested acquisition fails closed with `Conflict` until the overflow
-leases drop; non-blocking fast/`try_*` paths remain available.
+destructors running on a lease-holding thread. The per-thread
+lease tracker tracks up to 32 leases; the 33rd and further leases on
+the thread are untracked and put the tracker into overflow. While
+overflow leases are held, every blocking nested acquisition fails
+closed with `Conflict` until they drop; non-blocking fast/`try_*`
+paths remain available. A blocking nested acquisition may also
+return `Conflict` when the bounded wait proof exhausts its traversal
+budget without proving independence: that `Conflict` means
+"independence not proved", not a proven self-cycle.
 
 ## Panics
 
@@ -48,7 +53,11 @@ retained storage with timeouts, there is no timeout-based freeing.
 ## Close
 
 `try_close` (consuming) and `close_poll` (non-consuming, for
-`Arc<SharedPace>`) are non-blocking progress reports: while leases,
+`Arc<SharedPace>`) are progress reports that never wait for retained
+obligations to drain: the driving caller runs eligible destructors
+synchronously (outside internal locks), so its latency includes user
+destructor time, while concurrent `close_poll` callers fail fast with
+`IncompleteClose`. While leases,
 accepted work, cycles, or quarantine remain they return
 `Error::IncompleteClose` (with your root intact, for `try_close`).
 Entering `Closing` permanently stops new admissions, cancels

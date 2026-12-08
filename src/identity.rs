@@ -20,22 +20,12 @@ impl InstanceId {
     }
 }
 
-/// Generational logical identifier: identifies the object, not the lifetime of
-/// any pointer. Exhaustion retires rather than wraps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Generation(u64);
-
-impl Generation {
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
-}
-
 /// Allocated extent identity: generation included, independent of offset/size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExtentId(u64);
 
 impl ExtentId {
+    #[cfg(test)]
     pub const fn raw(self) -> u64 {
         self.0
     }
@@ -106,34 +96,6 @@ impl Instance {
     }
 }
 
-/// Issues generational IDs; retired at `u64::MAX`, never wraps.
-pub struct GenerationIssuer {
-    cursor: Cursor,
-}
-
-impl Default for GenerationIssuer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl GenerationIssuer {
-    pub fn new() -> Self {
-        Self {
-            cursor: Cursor::new(1),
-        }
-    }
-
-    pub fn next(&self) -> Option<Generation> {
-        self.cursor.next().map(Generation)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_next_for_tests(&self, value: u64) {
-        self.cursor.set_next_for_tests(value);
-    }
-}
-
 /// Issues extent IDs; retired at `u64::MAX`, never wraps.
 pub struct ExtentIdIssuer {
     cursor: Cursor,
@@ -152,6 +114,7 @@ impl ExtentIdIssuer {
         }
     }
 
+    #[cfg(test)]
     pub fn next(&self) -> Option<ExtentId> {
         self.cursor.next().map(ExtentId)
     }
@@ -191,14 +154,6 @@ mod tests {
         let cursor = Cursor::new(u64::MAX);
         assert_eq!(cursor.next(), Some(u64::MAX));
         assert_eq!(cursor.next(), None);
-    }
-
-    #[test]
-    fn generation_exhaustion_retires_instead_of_wrapping() {
-        let issuer = GenerationIssuer::new();
-        issuer.set_next_for_tests(u64::MAX);
-        assert_eq!(issuer.next().unwrap().raw(), u64::MAX);
-        assert!(issuer.next().is_none());
     }
 
     #[test]

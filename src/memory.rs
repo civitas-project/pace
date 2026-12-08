@@ -85,7 +85,7 @@ mod lease_tests {
                         loop {
                             let Some(key) = cursor else { break None };
                             let page = pool.pages.get(key).unwrap().get();
-                            if page.core.lowest_fit_offset(64, 64).is_some() {
+                            if page.core.has_fitting_extent(64, 64) {
                                 break Some(key);
                             }
                             cursor = page.next;
@@ -191,6 +191,48 @@ mod lease_tests {
         pool.teardown(&root);
         assert_eq!(root.charged(), 0);
     }
+
+    #[test]
+    fn compaction_target_allocates_exact_lower_hole_not_tighter_upper() {
+        // F10: one 512-byte page with holes (0,128) and (256,32); the
+        // 32-byte object at 192 must relocate to offset 0 exactly, via
+        // the same-page compaction branch (allow_new_page = false).
+        let root = PageRoot::new(65536);
+        let mut pool = MemoryPool::new(512, 64);
+        let a = pool.allocate(&root, 128, 8, true).unwrap();
+        let keep = pool.allocate(&root, 64, 8, true).unwrap();
+        let obj = pool.allocate(&root, 32, 8, true).unwrap();
+        let keep2 = pool.allocate(&root, 32, 8, true).unwrap();
+        let x = pool.allocate(&root, 32, 8, true).unwrap();
+        let fill = pool.allocate(&root, 224, 8, true).unwrap();
+        assert_eq!(
+            (
+                a.offset,
+                keep.offset,
+                obj.offset,
+                keep2.offset,
+                x.offset,
+                fill.offset
+            ),
+            (0, 128, 192, 224, 256, 288)
+        );
+        assert_eq!(pool.page_count(), 1);
+        pool.release(&root, a).unwrap();
+        pool.release(&root, x).unwrap();
+
+        let dst = pool
+            .allocate_relocation_target(&root, obj, 32, 8, false)
+            .unwrap();
+        assert_eq!(dst.page_slot, obj.page_slot);
+        assert_eq!(dst.offset, 0);
+
+        pool.release(&root, dst).unwrap();
+        for loc in [keep, obj, keep2, fill] {
+            pool.release(&root, loc).unwrap();
+        }
+        pool.teardown(&root);
+        assert_eq!(root.charged(), 0);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,16 +306,8 @@ impl MemoryPool {
         self.warm_count
     }
 
-    pub(crate) fn page_size(&self) -> usize {
-        self.page_size
-    }
-
     pub(crate) fn page_count(&self) -> usize {
         self.pages.len()
-    }
-
-    pub(crate) fn max_alignment(&self) -> usize {
-        self.max_alignment
     }
 
     fn head_mut(&mut self, kind: PageKind) -> &mut Option<SlotKey> {
@@ -363,7 +397,36 @@ impl MemoryPool {
             let mut cursor = head;
             while let Some(slot) = cursor {
                 let page = self.pages.get(slot).unwrap().get();
-                if Some(slot) != exclude && page.core.lowest_fit_offset(size, align).is_some() {
+                if Some(slot) != exclude && page.core.has_fitting_extent(size, align) {
+                    return Some(slot);
+                }
+                cursor = page.available.unwrap().2;
+            }
+        }
+        None
+    }
+
+    /// B06: first fitting movable page (in availability order) that a
+    /// compaction move from `src_slot` may target under the monotone
+    /// objective: a lower page index, or any page when the move
+    /// empties the source page.
+    fn relocation_page_candidate(
+        &self,
+        size: usize,
+        align: usize,
+        src_slot: SlotKey,
+        src_empties: bool,
+    ) -> Option<SlotKey> {
+        for &head in &self.availability[1] // bucket 1 = Movable, as in available_page
+                [Self::size_class(size)..]
+        {
+            let mut cursor = head;
+            while let Some(slot) = cursor {
+                let page = self.pages.get(slot).unwrap().get();
+                if slot != src_slot
+                    && (src_empties || slot.index < src_slot.index)
+                    && page.core.has_fitting_extent(size, align)
+                {
                     return Some(slot);
                 }
                 cursor = page.available.unwrap().2;
@@ -472,6 +535,33 @@ impl MemoryPool {
         let page = self.pages.get_mut(page_slot).unwrap().get_mut();
         let was_empty = page.core.occupied_count() == 0;
         let ext = page.core.allocate(root, size, align)?;
+        let ptr = page.core.slot_ptr(ext.offset, size, align);
+        if was_empty {
+            self.warm_count = self.warm_count.saturating_sub(1);
+        }
+        self.refresh_available(page_slot);
+        Ok(ExtentLocation {
+            page_slot,
+            key: ext.key,
+            offset: ext.offset,
+            len: ext.len,
+            ptr,
+        })
+    }
+
+    fn allocate_on_page_at(
+        &mut self,
+        root: &PageRoot,
+        page_slot: SlotKey,
+        aligned_start: usize,
+        size: usize,
+        align: usize,
+    ) -> Result<ExtentLocation, Error> {
+        let page = self.pages.get_mut(page_slot).unwrap().get_mut();
+        let was_empty = page.core.occupied_count() == 0;
+        let ext = page
+            .core
+            .allocate_at_offset(root, aligned_start, size, align)?;
         let ptr = page.core.slot_ptr(ext.offset, size, align);
         if was_empty {
             self.warm_count = self.warm_count.saturating_sub(1);
@@ -714,9 +804,24 @@ impl MemoryPool {
         }
 
         // First try other existing movable pages (excluding `src.page_slot`).
-        if let Some(page_slot) =
+        // B06 monotone objective for compaction (`!allow_new_page`): a
+        // cross-page move must strictly decrease the lexicographic
+        // measure (non-empty movable pages, sum of size*page-index,
+        // sum of size*offset). It therefore goes only to a lower-index
+        // page, or anywhere when it empties the source page. Without
+        // this, a shuttle fitting in both pages' remainders ping-pongs
+        // forever. Explicit relocation (`allow_new_page`) is exempt:
+        // the caller asked for that move.
+        let cross_page = if allow_new_page {
             self.available_page(PageKind::Movable, size, align, Some(src.page_slot))
-        {
+        } else {
+            let src_empties = self
+                .pages
+                .get(src.page_slot)
+                .is_some_and(|pg| pg.get().core.occupied_count() <= 1);
+            self.relocation_page_candidate(size, align, src.page_slot, src_empties)
+        };
+        if let Some(page_slot) = cross_page {
             let dst = self.allocate_on_page(root, page_slot, size, align)?;
             if let Err(error) = Self::validate_disjoint_move(src, dst) {
                 self.release(root, dst)?;
@@ -738,7 +843,16 @@ impl MemoryPool {
             None => false,
         };
         if should_try_same_page {
-            match self.allocate_on_page(root, src.page_slot, size, align) {
+            // B05: for compaction (`!allow_new_page`), allocate exactly in
+            // the probed lowest-offset extent instead of an unconstrained
+            // best-fit pick that could land at or above `src.offset`.
+            let allocated = if allow_new_page {
+                self.allocate_on_page(root, src.page_slot, size, align)
+            } else {
+                let off = same_page_fit.expect("probed fit above");
+                self.allocate_on_page_at(root, src.page_slot, off, size, align)
+            };
+            match allocated {
                 Ok(dst) => {
                     if let Err(error) = Self::validate_disjoint_move(src, dst) {
                         self.release(root, dst)?;

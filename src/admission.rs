@@ -1,7 +1,7 @@
 //! Distributed registered admission with checked epochs.
 //!
-//! Uses a fixed array of `MAX_ADMISSION_SLOTS` slot counters plus an overflow
-//! counter and a global `state_epoch` (`SeqCst`). Entrants store slot active
+//! Uses a fixed array of `MAX_ADMISSION_SLOTS` checked per-slot counters
+//! and a global `state_epoch` (`SeqCst`). Entrants store slot active
 //! BEFORE loading `state_epoch`; closer stores `Closing` in `state_epoch` BEFORE
 //! scanning slots. By `SeqCst` total ordering, an entrant that observed `Active`
 //! cannot be missed by the closer's quiescence check.

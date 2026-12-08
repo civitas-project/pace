@@ -11,10 +11,10 @@ U + C + R + A = L
 
 | Symbol | Meaning | `BudgetStats` field |
 |---|---|---|
-| `U` | unassigned, never yet committed | (derived) |
+| `U` | unassigned available capacity | `available` |
 | `C` | local(shared) credits held by shards | `credits` |
 | `R` | reserved by in-flight preparation | `reserved` |
-| `A` | available for new allocation | `available` |
+| `A` | committed charged allocation | `charged` |
 
 `stats()` returns one coherent ledger snapshot plus two backend
 diagnostics sampled separately: `outstanding` (bytes the backend
@@ -55,7 +55,7 @@ for as long as it is retained, by design, and visible in
 
 ## Credits (shared roots)
 
-Allocation normally reserves directly from `A`. Shared roots can
+Allocation normally reserves directly from `U` (unassigned available capacity; `A` is already-committed charged allocation). Shared roots can
 preallocate credits into per-thread shards (`preallocate_credit`),
 spend them via stealing/refill paths, and reclaim leftovers
 (`reclaim_credits`). Credits are an accounting mechanism inside the

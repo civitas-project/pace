@@ -25,7 +25,6 @@ pub(crate) struct GroupDestroyPlan {
 }
 
 pub(crate) struct GraphNode {
-    pub(crate) object_slot: SlotKey,
     pub(crate) in_degree: usize,
     pub(crate) out_head: Option<SlotKey>,
     pub(crate) in_head: Option<SlotKey>,
@@ -35,7 +34,6 @@ pub(crate) struct GraphNode {
 pub(crate) struct GraphEdge {
     pub(crate) from_node: SlotKey,
     pub(crate) to_node: SlotKey,
-    pub(crate) from_object: SlotKey,
     pub(crate) to_object: SlotKey,
     pub(crate) multiplicity: usize,
     pub(crate) next_out: Option<SlotKey>,
@@ -66,10 +64,6 @@ impl GraphEngine {
 
     pub(crate) fn edge_count(&self) -> usize {
         self.edges.len()
-    }
-
-    pub(crate) fn node_count(&self) -> usize {
-        self.nodes.len()
     }
 
     /// Finds an existing canonical edge `from_node -> to_node`, if any.
@@ -133,7 +127,6 @@ impl GraphEngine {
                 StagedRawOwned::allocate(
                     root,
                     GraphNode {
-                        object_slot: from_obj,
                         in_degree: 0,
                         out_head: None,
                         in_head: None,
@@ -150,7 +143,6 @@ impl GraphEngine {
                 StagedRawOwned::allocate(
                     root,
                     GraphNode {
-                        object_slot: to_obj,
                         in_degree: 0,
                         out_head: None,
                         in_head: None,
@@ -175,7 +167,6 @@ impl GraphEngine {
                     index: 0,
                     generation: 1,
                 },
-                from_object: from_obj,
                 to_object: to_obj,
                 multiplicity: 1,
                 next_out: None,

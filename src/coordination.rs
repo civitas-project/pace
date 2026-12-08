@@ -25,15 +25,11 @@ const MAX_WORK_STEPS: usize = 96;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WorkBudget {
     remaining: usize,
-    consumed: usize,
 }
 
 impl WorkBudget {
     pub(crate) const fn new(remaining: usize) -> Self {
-        Self {
-            remaining,
-            consumed: 0,
-        }
+        Self { remaining }
     }
 
     pub(crate) fn try_consume(&mut self, units: usize) -> bool {
@@ -41,17 +37,33 @@ impl WorkBudget {
             return false;
         }
         self.remaining -= units;
-        self.consumed = self.consumed.saturating_add(units);
         true
     }
 
     pub(crate) const fn remaining(&self) -> usize {
         self.remaining
     }
+}
 
-    pub(crate) const fn consumed(&self) -> usize {
-        self.consumed
-    }
+/// Outcome of `CoordEngine::prove_waits`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitProof {
+    /// No self-block found within budget.
+    NoCycle,
+    /// A proven transitive self-block through this thread's leases.
+    SelfCycle,
+    /// Traversal budget exhausted: independence not proved.
+    BudgetExhausted,
+}
+
+/// Outcome of `CoordEngine::add_dependency_reconciling`: whether a new
+/// edge was actually linked (only then can a parked wait proof be
+/// stale and need lane publication), or the predecessor was already
+/// terminal and no edge was created.
+pub(crate) enum DependencyOutcome {
+    Inserted,
+    NoOp,
+    Canceled(GrantNotifications),
 }
 
 /// Why a bounded authorization attempt stopped. Budget exhaustion is not an
@@ -146,9 +158,7 @@ impl RequestId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum EffectTarget {
     Object(SlotKey),
-    Page(SlotKey),
     Stream(SlotKey),
-    GraphNode(SlotKey),
     RootGate,
 }
 
@@ -156,9 +166,7 @@ impl EffectTarget {
     fn bucket(self) -> usize {
         let (tag, idx, generation) = match self {
             EffectTarget::Object(k) => (1usize, k.index, k.generation as usize),
-            EffectTarget::Page(k) => (2, k.index, k.generation as usize),
             EffectTarget::Stream(k) => (3, k.index, k.generation as usize),
-            EffectTarget::GraphNode(k) => (4, k.index, k.generation as usize),
             EffectTarget::RootGate => (5, 0, 0),
         };
         tag.wrapping_mul(0x9E37_79B9)
@@ -170,9 +178,7 @@ impl EffectTarget {
     fn sort_key(self) -> (u8, usize, u64) {
         match self {
             EffectTarget::Object(k) => (0, k.index, k.generation),
-            EffectTarget::Page(k) => (1, k.index, k.generation),
             EffectTarget::Stream(k) => (2, k.index, k.generation),
-            EffectTarget::GraphNode(k) => (3, k.index, k.generation),
             EffectTarget::RootGate => (4, 0, 0),
         }
     }
@@ -280,6 +286,7 @@ struct TargetQueue {
     next_in_bucket: Option<SlotKey>,
     version: u64,
     pending_writers: usize,
+    #[cfg(test)]
     dirty_scan: bool,
     permission_lanes: AtomicU16,
     claim_retry: AtomicBool,
@@ -401,7 +408,6 @@ struct GrantCertificate {
     dep_cut_clear: bool,
     fast_bypass: bool,
     prefix_walk_completed: bool,
-    versions_saturated: bool,
     targets: [(SlotKey, u64); MAX_REQ_EFFECTS],
     target_count: usize,
     claim_tokens: [Option<ClaimToken>; MAX_REQ_EFFECTS],
@@ -416,6 +422,7 @@ struct PublicationAuthority<'a> {
 }
 
 impl<'a> PublicationAuthority<'a> {
+    #[cfg(test)]
     fn none() -> Self {
         Self {
             claims: &[],
@@ -511,6 +518,7 @@ struct RequestRecord {
     state: Mutex<(RequestStatus, usize)>,
     predecessor_scan: Mutex<PredecessorScan>,
     fast_bypass: bool,
+    #[cfg(test)]
     dep_priority: bool,
     retired: bool,
     object_grant_authorized: bool,
@@ -537,20 +545,28 @@ impl RequestRecord {
 
 #[derive(Default)]
 pub(crate) struct ScanCursor {
+    #[cfg(test)]
     index: usize,
+    #[cfg(test)]
     regular: bool,
+    #[cfg(test)]
     limit: Option<usize>,
+    #[cfg(test)]
     retry: Option<SlotKey>,
+    #[cfg(test)]
     setup_credit: usize,
 }
 
 impl ScanCursor {
     pub(crate) fn targets_only() -> Self {
-        Self {
-            regular: true,
-            limit: Some(0),
-            ..Self::default()
+        #[allow(unused_mut)]
+        let mut cursor = Self::default();
+        #[cfg(test)]
+        {
+            cursor.regular = true;
+            cursor.limit = Some(0);
         }
+        cursor
     }
 }
 
@@ -703,6 +719,7 @@ impl CoordEngine {
                 cascade_next: None,
                 state: Mutex::new((RequestStatus::Pending, 0)),
                 fast_bypass: false,
+                #[cfg(test)]
                 dep_priority: false,
                 retired: false,
                 object_grant_authorized: true,
@@ -774,6 +791,7 @@ impl CoordEngine {
                         next_in_bucket: None,
                         version: 1,
                         pending_writers: 0,
+                        #[cfg(test)]
                         dirty_scan: false,
                         permission_lanes: AtomicU16::new(0),
                         claim_retry: AtomicBool::new(false),
@@ -883,6 +901,7 @@ impl CoordEngine {
                 target_slot,
             });
         }
+        #[cfg(test)]
         if !fast_bypass {
             for b in bindings[..n_eff].iter().flatten() {
                 if let Some(tq) = self.targets.get_mut(b.target_slot) {
@@ -1006,34 +1025,6 @@ impl CoordEngine {
         Ok(rec.status())
     }
 
-    pub(crate) fn object_effect_slots(
-        &self,
-        id: RequestId,
-    ) -> ([Option<(SlotKey, bool)>; MAX_REQ_EFFECTS], usize) {
-        let mut out = [None; MAX_REQ_EFFECTS];
-        if id.instance != self.instance {
-            return (out, 0);
-        }
-        let Some(rec) = self.requests.get(id.slot).map(|r| r.get()) else {
-            return (out, 0);
-        };
-        if rec.retired {
-            return (out, 0);
-        }
-        let mut count = 0usize;
-        for b_opt in rec.effects[..rec.effect_count].iter().flatten() {
-            if let EffectTarget::Object(slot) = b_opt.effect.target {
-                let is_write = !matches!(
-                    b_opt.effect.access,
-                    EffectAccess::Read | EffectAccess::ByteRangeRead { .. }
-                );
-                out[count] = Some((slot, is_write));
-                count += 1;
-            }
-        }
-        (out, count)
-    }
-
     pub(crate) fn physical_blocker(
         &self,
         id: RequestId,
@@ -1053,6 +1044,290 @@ impl CoordEngine {
                 );
                 (!available(slot, write)).then_some(binding.target_slot)
             })
+    }
+
+    /// Bounded proof that parking on `id` cannot self-block the calling
+    /// thread through its transitive waits-for closure.
+    ///
+    /// Edges followed: same-target queue predecessors whose effect
+    /// canonically conflicts with the visited request's effect (the
+    /// same predicate grant checking uses), and unresolved semantic
+    /// (dependency) predecessors. A visited request is a proven cycle
+    /// when (a) its object footprint physically conflicts with a lease
+    /// this thread holds, or (b) it is `Accepted` and this thread owns
+    /// its holder lease (its completion requires the caller to drop a
+    /// lease it cannot drop while parked). Work is charged per queue
+    /// node inspected, per dependency edge, and per visited-set scan;
+    /// exceeding the unit budget yields `BudgetExhausted` (fail-closed
+    /// for callers holding leases), never a proven cycle.
+    pub(crate) fn prove_waits(
+        &self,
+        id: RequestId,
+        held: &[Option<crate::reentrancy::HeldLease>],
+    ) -> WaitProof {
+        const MAX_VISITED: usize = 256;
+        const MAX_UNITS: usize = 8192;
+        let mut units = 0usize;
+        let mut visited: [Option<SlotKey>; MAX_VISITED] = [None; MAX_VISITED];
+        let mut tail = 0usize;
+        visited[tail] = Some(id.slot);
+        tail += 1;
+        let mut head = 0usize;
+        while head < tail {
+            let cur = visited[head].expect("visited slot");
+            head += 1;
+            let Some(rec) = self.requests.get(cur).map(|r| r.get()) else {
+                continue;
+            };
+            if rec.retired || rec.status().is_terminal() {
+                continue;
+            }
+            // (b) Accepted-holder ownership: completion needs this thread.
+            // G02: every held-entry inspection (including empty slots)
+            // is charged to the same unit budget as graph traversal.
+            // H02: the status is snapshotted once from the already-copied
+            // record instead of re-locking it per held entry; the proof
+            // runs under the registry guard, and the rest of the proof
+            // already reads this same record snapshot.
+            let is_accepted = rec.status() == RequestStatus::Accepted;
+            for held_entry in held.iter() {
+                units += 1;
+                if units > MAX_UNITS {
+                    return WaitProof::BudgetExhausted;
+                }
+                let Some(h) = held_entry else { continue };
+                if is_accepted
+                    && h.owner
+                        == Some(RequestId {
+                            instance: self.instance,
+                            slot: cur,
+                        })
+                {
+                    return WaitProof::SelfCycle;
+                }
+            }
+            // (a) Physical footprint conflict with a held lease.
+            let mut conflicts = false;
+            'footprint: for binding in rec.effects[..rec.effect_count].iter().flatten() {
+                let EffectTarget::Object(slot) = binding.effect.target else {
+                    continue;
+                };
+                let pred_write = !matches!(
+                    binding.effect.access,
+                    EffectAccess::Read | EffectAccess::ByteRangeRead { .. }
+                );
+                for held_entry in held.iter() {
+                    units += 1;
+                    if units > MAX_UNITS {
+                        return WaitProof::BudgetExhausted;
+                    }
+                    if let Some(h) = held_entry
+                        && h.slot == slot
+                        && (h.is_write || pred_write)
+                    {
+                        conflicts = true;
+                        break 'footprint;
+                    }
+                }
+            }
+            if conflicts {
+                return WaitProof::SelfCycle;
+            }
+            // Expand queue predecessors: earlier conflicting nodes only.
+            for binding in rec.effects[..rec.effect_count].iter().flatten() {
+                let mut cursor = self
+                    .targets
+                    .get(binding.target_slot)
+                    .and_then(|t| t.get().head);
+                while let Some(node_slot) = cursor {
+                    if node_slot == binding.queue_node {
+                        break;
+                    }
+                    units += 1;
+                    if units > MAX_UNITS {
+                        return WaitProof::BudgetExhausted;
+                    }
+                    let Some(node) = self.queue_nodes.get(node_slot).map(|n| n.get()) else {
+                        break;
+                    };
+                    let (pred_req, pred_effect, next) = (node.request, node.effect, node.next);
+                    cursor = next;
+                    if pred_req == cur || !binding.effect.conflicts(&pred_effect) {
+                        continue;
+                    }
+                    let pred_terminal = self.requests.get(pred_req).is_none_or(|r| {
+                        let r = r.get();
+                        r.retired || r.status().is_terminal()
+                    });
+                    if pred_terminal {
+                        continue;
+                    }
+                    units += tail;
+                    if units > MAX_UNITS {
+                        return WaitProof::BudgetExhausted;
+                    }
+                    if !visited[..tail].contains(&Some(pred_req)) {
+                        if tail == MAX_VISITED {
+                            return WaitProof::BudgetExhausted;
+                        }
+                        visited[tail] = Some(pred_req);
+                        tail += 1;
+                    }
+                }
+            }
+            // Expand unresolved dependency predecessors.
+            let mut sub = rec.incoming_head;
+            while let Some(sub_slot) = sub {
+                units += 1;
+                if units > MAX_UNITS {
+                    return WaitProof::BudgetExhausted;
+                }
+                let Some(sn) = self.sub_nodes.get(sub_slot).map(|n| n.get()) else {
+                    break;
+                };
+                let (pred_req, next) = (sn.pred, sn.incoming_next);
+                sub = next;
+                if sn.resolved {
+                    continue;
+                }
+                units += tail;
+                if units > MAX_UNITS {
+                    return WaitProof::BudgetExhausted;
+                }
+                if !visited[..tail].contains(&Some(pred_req)) {
+                    if tail == MAX_VISITED {
+                        return WaitProof::BudgetExhausted;
+                    }
+                    visited[tail] = Some(pred_req);
+                    tail += 1;
+                }
+            }
+        }
+        WaitProof::NoCycle
+    }
+
+    fn request_is_terminal(&self, slot: SlotKey) -> bool {
+        self.requests.get(slot).is_none_or(|r| {
+            let r = r.get();
+            r.retired || r.status().is_terminal()
+        })
+    }
+
+    /// Wait-lane mask of every non-terminal request queued behind `id`
+    /// (transitively, over conflicting queue edges and unresolved
+    /// subscriber edges), for proof invalidation when a new dependency
+    /// edge makes `id` wait on something new. Work-budget bounded; on
+    /// exhaustion returns all lanes (safe broadcast) rather than
+    /// risking a lost wakeup.
+    pub(crate) fn successor_lanes(&self, id: RequestId) -> u16 {
+        // G01/G02: mirror the edges a wait proof can traverse --
+        // queue successors only across a canonical `conflicts` edge,
+        // semantic successors while unresolved -- skipping terminal
+        // requests before enqueue. Every queue-node/edge inspection
+        // and visited-set scan length is charged against one work
+        // budget; exhaustion (or a full lane mask, which needs no
+        // further information) falls back to an all-lane broadcast.
+        const MAX_VISITED: usize = 256;
+        const MAX_UNITS: usize = 8192;
+        let mut units = 0usize;
+        let mut visited: [Option<SlotKey>; MAX_VISITED] = [None; MAX_VISITED];
+        let mut tail = 0usize;
+        visited[tail] = Some(id.slot);
+        tail += 1;
+        let mut lanes = 1u16 << id.wait_lane();
+        let mut head = 0usize;
+        while head < tail {
+            let cur = visited[head].expect("visited slot");
+            head += 1;
+            let Some(rec) = self.requests.get(cur).map(|r| r.get()) else {
+                continue;
+            };
+            if rec.retired || rec.status().is_terminal() {
+                continue;
+            }
+            // Queue successors on each of cur's targets.
+            for binding in rec.effects[..rec.effect_count].iter().flatten() {
+                let mut cursor = self
+                    .queue_nodes
+                    .get(binding.queue_node)
+                    .map(|n| n.get().next)
+                    .unwrap_or(None);
+                while let Some(node_slot) = cursor {
+                    units += 1;
+                    if units > MAX_UNITS {
+                        return u16::MAX;
+                    }
+                    let Some(node) = self.queue_nodes.get(node_slot).map(|n| n.get()) else {
+                        break;
+                    };
+                    let succ_req = node.request;
+                    cursor = node.next;
+                    if succ_req == cur
+                        || !binding.effect.conflicts(&node.effect)
+                        || self.request_is_terminal(succ_req)
+                    {
+                        continue;
+                    }
+                    units += tail;
+                    if units > MAX_UNITS {
+                        return u16::MAX;
+                    }
+                    lanes |= 1
+                        << (RequestId {
+                            instance: self.instance,
+                            slot: succ_req,
+                        })
+                        .wait_lane();
+                    if lanes == u16::MAX {
+                        return u16::MAX;
+                    }
+                    if !visited[..tail].contains(&Some(succ_req)) {
+                        if tail == MAX_VISITED {
+                            return u16::MAX;
+                        }
+                        visited[tail] = Some(succ_req);
+                        tail += 1;
+                    }
+                }
+            }
+            // Semantic successors: requests depending on cur.
+            let mut sub = rec.subscribers_head;
+            while let Some(sub_slot) = sub {
+                units += 1;
+                if units > MAX_UNITS {
+                    return u16::MAX;
+                }
+                let Some(sn) = self.sub_nodes.get(sub_slot).map(|n| n.get()) else {
+                    break;
+                };
+                let (succ_req, next) = (sn.succ, sn.next);
+                sub = next;
+                if sn.resolved || self.request_is_terminal(succ_req) {
+                    continue;
+                }
+                units += tail;
+                if units > MAX_UNITS {
+                    return u16::MAX;
+                }
+                lanes |= 1
+                    << (RequestId {
+                        instance: self.instance,
+                        slot: succ_req,
+                    })
+                    .wait_lane();
+                if lanes == u16::MAX {
+                    return u16::MAX;
+                }
+                if !visited[..tail].contains(&Some(succ_req)) {
+                    if tail == MAX_VISITED {
+                        return u16::MAX;
+                    }
+                    visited[tail] = Some(succ_req);
+                    tail += 1;
+                }
+            }
+        }
+        lanes
     }
 
     pub(crate) fn release_permission(&self, object: SlotKey) -> u16 {
@@ -1099,6 +1374,7 @@ impl CoordEngine {
     /// Checks whether `id` is eligible for all-or-none grant and transitions
     /// `Pending -> Granted` if so.
     /// Returns `Ok(true)` if granted (or already `Granted`), `Ok(false)` if blocked.
+    #[cfg(test)]
     pub(crate) fn try_grant(&mut self, id: RequestId) -> Result<bool, Error> {
         self.try_grant_inner(id, false)
     }
@@ -1512,6 +1788,7 @@ impl CoordEngine {
         }
     }
 
+    #[cfg(test)]
     fn try_grant_inner(&mut self, id: RequestId, bypass_only: bool) -> Result<bool, Error> {
         loop {
             let mut budget = WorkBudget::new(MAX_WORK_STEPS);
@@ -1523,6 +1800,7 @@ impl CoordEngine {
         }
     }
 
+    #[cfg(test)]
     fn try_grant_budgeted(
         &mut self,
         id: RequestId,
@@ -1604,6 +1882,11 @@ impl CoordEngine {
         }
         // Exceptional stabilization: registry and group guards remain held.
         // Each effect walks at most the number of charged queue nodes.
+        // The recomputed limit below is a finite charged-footprint
+        // bound (effect_count x queue_nodes + 1), not an unbounded
+        // retry: this exceptional path runs only at version saturation
+        // or repeated invalidation, and liveness takes precedence over
+        // tail latency there (B08, documented contract).
         let limit = rec
             .effect_count
             .saturating_mul(self.queue_nodes.len())
@@ -1796,10 +2079,6 @@ impl CoordEngine {
             targets[target_count] = (binding.target_slot, version);
             target_count += 1;
         }
-        let versions_saturated = self.structural_revision == u64::MAX
-            || targets[..target_count]
-                .iter()
-                .any(|&(_, version)| version == u64::MAX);
         let mut claim_tokens = [None; MAX_REQ_EFFECTS];
         for (claim_count, claim) in authority.claims.iter().flatten().enumerate() {
             claim_tokens[claim_count] = Some(claim.token);
@@ -1810,7 +2089,6 @@ impl CoordEngine {
             dep_cut_clear: rec.incoming_head.is_none(),
             fast_bypass: rec.fast_bypass,
             prefix_walk_completed,
-            versions_saturated,
             targets,
             target_count,
             claim_tokens,
@@ -2083,6 +2361,7 @@ impl CoordEngine {
     /// Cancels a `Pending` or `Granted` (unaccepted) request, releasing its
     /// effect claims and cascade-canceling `required_success` dependents.
     /// Rejects `Accepted` requests (`Error::Conflict`, no forced revoke).
+    #[cfg(test)]
     pub(crate) fn cancel(&mut self, root: &PageRoot, id: RequestId) -> Result<(), Error> {
         self.cancel_with_events(root, id, |_, _| {}).map(|_| ())
     }
@@ -2234,7 +2513,10 @@ impl CoordEngine {
                 if let Some(tq) = self.targets.get_mut(t_slot) {
                     let tq_mut = tq.get_mut();
                     tq_mut.version = tq_mut.version.saturating_add(1);
-                    tq_mut.dirty_scan = true;
+                    #[cfg(test)]
+                    {
+                        tq_mut.dirty_scan = true;
+                    }
                     if is_write_like {
                         tq_mut.pending_writers = tq_mut.pending_writers.saturating_sub(1);
                     }
@@ -2281,7 +2563,10 @@ impl CoordEngine {
                     continue;
                 }
                 if succ.incoming_head.is_none() {
-                    succ.dep_priority = true;
+                    #[cfg(test)]
+                    {
+                        succ.dep_priority = true;
+                    }
                     let effects = succ.effects;
                     for binding in effects.iter().flatten() {
                         self.mark_handover(binding.target_slot);
@@ -2519,13 +2804,22 @@ impl CoordEngine {
     }
 
     pub(crate) fn has_live_requests(&self) -> bool {
-        let mut live = false;
+        // Short-circuit existence (F08); exact counting stays in
+        // `live_request_count` for diagnostics.
+        self.requests
+            .any(&mut |_, rec| !rec.get().status().is_terminal())
+    }
+
+    /// Exact number of non-terminal (pending/granted/accepted) requests.
+    /// Terminal-but-not-retired requests are not live.
+    pub(crate) fn live_request_count(&self) -> usize {
+        let mut count = 0usize;
         self.requests.for_each(&mut |_, rec| {
             if !rec.get().status().is_terminal() {
-                live = true;
+                count += 1;
             }
         });
-        live
+        count
     }
 
     pub(crate) fn has_live_for_target(&self, target: EffectTarget) -> bool {
@@ -3013,8 +3307,8 @@ impl CoordEngine {
         required_success: bool,
     ) -> Result<(), Error> {
         match self.add_dependency_reconciling(root, pred, succ, required_success, |_, _| {})? {
-            Some(_) => Err(Error::DependencyFailed),
-            None => Ok(()),
+            DependencyOutcome::Canceled(_) => Err(Error::DependencyFailed),
+            DependencyOutcome::Inserted | DependencyOutcome::NoOp => Ok(()),
         }
     }
 
@@ -3023,7 +3317,12 @@ impl CoordEngine {
     /// semantic + queue-ordering cycles via bounded visited DFS (`Error::CycleDetected`).
     /// If `succ` is currently `Granted` (unaccepted), executes the grant
     /// invalidation protocol cleanly (`Granted -> Pending`, bumping target versions).
-    /// Returns cancellation events if an already failed required predecessor cancels `succ`.
+    /// Returns `DependencyOutcome::Canceled` with cancellation events if
+    /// an already failed required predecessor cancels `succ`,
+    /// `DependencyOutcome::Inserted` when a new edge was linked, and
+    /// `DependencyOutcome::NoOp` when the predecessor was already
+    /// terminal and no edge was created (G01: callers must not publish
+    /// proof invalidation for a no-op).
     pub(crate) fn add_dependency_reconciling(
         &mut self,
         root: &PageRoot,
@@ -3031,7 +3330,7 @@ impl CoordEngine {
         succ: RequestId,
         required_success: bool,
         reconcile: impl FnMut(&Self, SlotKey),
-    ) -> Result<Option<GrantNotifications>, Error> {
+    ) -> Result<DependencyOutcome, Error> {
         if pred.instance != self.instance || succ.instance != self.instance {
             return Err(Error::CrossInstance);
         }
@@ -3173,12 +3472,13 @@ impl CoordEngine {
         }
 
         match pred_status {
-            RequestStatus::Committed(Ok(())) => Ok(None),
+            RequestStatus::Committed(Ok(())) => Ok(DependencyOutcome::NoOp),
             RequestStatus::Committed(Err(_)) | RequestStatus::Canceled => {
                 if required_success {
-                    self.cancel_with_events(root, succ, reconcile).map(Some)
+                    self.cancel_with_events(root, succ, reconcile)
+                        .map(DependencyOutcome::Canceled)
                 } else {
-                    Ok(None)
+                    Ok(DependencyOutcome::NoOp)
                 }
             }
             RequestStatus::Pending | RequestStatus::Granted | RequestStatus::Accepted => {
@@ -3229,11 +3529,14 @@ impl CoordEngine {
                     if let Some(tq) = self.targets.get_mut(b.target_slot) {
                         let tq_mut = tq.get_mut();
                         tq_mut.version = tq_mut.version.saturating_add(1);
-                        tq_mut.dirty_scan = true;
+                        #[cfg(test)]
+                        {
+                            tq_mut.dirty_scan = true;
+                        }
                         self.mark_handover(b.target_slot);
                     }
                 }
-                Ok(None)
+                Ok(DependencyOutcome::Inserted)
             }
         }
     }
@@ -3704,7 +4007,8 @@ mod tests {
             let rec = coord.requests.get(saturated.slot).unwrap().get();
             coord.grant_certificate(rec, saturated, &PublicationAuthority::none(), true)
         };
-        assert!(saturated_cert.versions_saturated);
+        // Saturated versions cannot certify equality; validation below
+        // must still succeed via the completed protected prefix walk.
         {
             let rec = coord.requests.get(saturated.slot).unwrap().get();
             assert!(coord.validate_grant_certificate(
@@ -5942,7 +6246,6 @@ mod tests {
             coord.grant_with_authorization(candidate, false, true, &mut small),
             Ok(GrantOutcome::BudgetExhausted)
         );
-        assert_eq!(small.consumed(), 4);
         assert_eq!(small.remaining(), 0);
         assert_eq!(coord.status(candidate), Ok(RequestStatus::Pending));
 
@@ -6851,5 +7154,467 @@ mod tests {
             coord.cancel(&root, id).unwrap();
             coord.retire(&root, id).unwrap();
         }
+    }
+
+    // F01/F04 unit-level proof checks (Miri-compatible selection).
+    #[test]
+    fn prove_waits_detects_accepted_owner_through_dependency() {
+        let root = PageRoot::new(65536);
+        let instance = Instance::new().issue().unwrap();
+        let mut coord = CoordEngine::new(instance);
+        let slot = |index: usize| SlotKey {
+            index,
+            generation: 1,
+        };
+        let read = |index: usize| Effect {
+            target: EffectTarget::Object(slot(index)),
+            access: EffectAccess::Read,
+        };
+        let write = |index: usize| Effect {
+            target: EffectTarget::Object(slot(index)),
+            access: EffectAccess::Write,
+        };
+        let rx = coord.register(&root, &[read(0)], &[]).unwrap();
+        assert!(coord.try_grant(rx).unwrap());
+        coord.accept_with_holders(rx, 1).unwrap();
+        let token = crate::reentrancy::ReentryToken::record_request(instance, slot(0), false, rx);
+        let ry = coord
+            .register(
+                &root,
+                &[read(1)],
+                &[DepSpec {
+                    pred: rx,
+                    required_success: true,
+                }],
+            )
+            .unwrap();
+        let w = coord.register(&root, &[write(1)], &[]).unwrap();
+        let (held, overflow) = crate::reentrancy::held_entries(instance);
+        assert!(!overflow);
+        assert_eq!(coord.prove_waits(w, &held), WaitProof::SelfCycle);
+        drop(token);
+        coord.cancel(&root, w).unwrap();
+        coord.cancel(&root, ry).unwrap();
+        coord.release_one_holder(&root, rx, Ok(()), false).unwrap();
+        for id in [w, ry, rx] {
+            coord.retire(&root, id).unwrap();
+        }
+        assert_eq!((root.charged(), root.outstanding()), (0, 0));
+    }
+
+    #[test]
+    fn prove_waits_ignores_nonconflicting_predecessor() {
+        let root = PageRoot::new(65536);
+        let instance = Instance::new().issue().unwrap();
+        let mut coord = CoordEngine::new(instance);
+        let slot = |index: usize| SlotKey {
+            index,
+            generation: 1,
+        };
+        let read = |index: usize| Effect {
+            target: EffectTarget::Object(slot(index)),
+            access: EffectAccess::Read,
+        };
+        let write = |index: usize| Effect {
+            target: EffectTarget::Object(slot(index)),
+            access: EffectAccess::Write,
+        };
+        // Predecessor batch holds write(0) + read(1); my batch wants
+        // read(1) + read(2). The read(1) pair is compatible, so the
+        // write(0) effect must not be reached through this edge.
+        let t1 = coord.register(&root, &[write(0), read(1)], &[]).unwrap();
+        let mine = coord.register(&root, &[read(1), read(2)], &[]).unwrap();
+        let token = crate::reentrancy::ReentryToken::record(instance, slot(0), true);
+        let (held, overflow) = crate::reentrancy::held_entries(instance);
+        assert!(!overflow);
+        assert_eq!(coord.prove_waits(mine, &held), WaitProof::NoCycle);
+        drop(token);
+        coord.cancel(&root, t1).unwrap();
+        coord.cancel(&root, mine).unwrap();
+        coord.retire(&root, t1).unwrap();
+        coord.retire(&root, mine).unwrap();
+        assert_eq!((root.charged(), root.outstanding()), (0, 0));
+    }
+
+    // G01/G02/G06: successor invalidation precision, work accounting,
+    // and the three WaitProof outcomes.
+    #[test]
+    fn successor_lanes_skips_compatible_queue_successor() {
+        let root = PageRoot::new(65536);
+        let instance = Instance::new().issue().unwrap();
+        let mut coord = CoordEngine::new(instance);
+        let slot = |index: usize| SlotKey {
+            index,
+            generation: 1,
+        };
+        let read = |index: usize| Effect {
+            target: EffectTarget::Object(slot(index)),
+            access: EffectAccess::Read,
+        };
+        let write = |index: usize| Effect {
+            target: EffectTarget::Object(slot(index)),
+            access: EffectAccess::Write,
+        };
+        let base = coord.register(&root, &[read(1)], &[]).unwrap();
+        let compat = coord.register(&root, &[read(1)], &[]).unwrap();
+        let conflict = coord.register(&root, &[write(1)], &[]).unwrap();
+        for id in [base, compat, conflict] {
+            coord.defer_object_grant(id);
+        }
+        // read/read never blocks the grant scan, so a proof can never
+        // reach `compat` through `base`; its lane must not be published
+        // (and traversal must not continue through it).
+        let lanes = coord.successor_lanes(base);
+        assert_eq!(lanes & (1 << compat.wait_lane()), 0, "lanes={lanes:#06x}");
+        assert_ne!(lanes & (1 << base.wait_lane()), 0);
+        assert_ne!(lanes & (1 << conflict.wait_lane()), 0);
+        for id in [base, compat, conflict] {
+            coord.cancel(&root, id).unwrap();
+            coord.retire(&root, id).unwrap();
+        }
+        assert_eq!((root.charged(), root.outstanding()), (0, 0));
+    }
+
+    #[test]
+    fn successor_lanes_many_compatible_reads_do_not_broadcast() {
+        // G01 counterexample shape: hundreds of compatible readers
+        // queued behind base must not exhaust the vertex budget and
+        // force an all-lane broadcast.
+        let root = PageRoot::new(4_000_000);
+        let instance = Instance::new().issue().unwrap();
+        let mut coord = CoordEngine::new(instance);
+        let eff = Effect {
+            target: EffectTarget::Object(SlotKey {
+                index: 9,
+                generation: 1,
+            }),
+            access: EffectAccess::Read,
+        };
+        let base = coord.register(&root, &[eff], &[]).unwrap();
+        coord.defer_object_grant(base);
+        let mut readers = Vec::new();
+        for _ in 0..280 {
+            let r = coord.register(&root, &[eff], &[]).unwrap();
+            coord.defer_object_grant(r);
+            readers.push(r);
+        }
+        let lanes = coord.successor_lanes(base);
+        assert_eq!(
+            lanes,
+            1 << base.wait_lane(),
+            "compatible-only queue must not broadcast: lanes={lanes:#06x}"
+        );
+        coord.cancel(&root, base).unwrap();
+        for r in readers {
+            coord.cancel(&root, r).unwrap();
+            coord.retire(&root, r).unwrap();
+        }
+        coord.retire(&root, base).unwrap();
+        assert_eq!((root.charged(), root.outstanding()), (0, 0));
+    }
+
+    #[test]
+    fn prove_waits_budget_exhausted_on_long_conflicting_chain() {
+        let root = PageRoot::new(4_000_000);
+        let instance = Instance::new().issue().unwrap();
+        let mut coord = CoordEngine::new(instance);
+        let eff = Effect {
+            target: EffectTarget::Object(SlotKey {
+                index: 0,
+                generation: 1,
+            }),
+            access: EffectAccess::Write,
+        };
+        let mut writers = Vec::new();
+        for _ in 0..200 {
+            writers.push(coord.register(&root, &[eff], &[]).unwrap());
+        }
+        let last = *writers.last().unwrap();
+        let (held, overflow) = crate::reentrancy::held_entries(instance);
+        assert!(!overflow);
+        assert_eq!(coord.prove_waits(last, &held), WaitProof::BudgetExhausted);
+        for id in writers {
+            coord.cancel(&root, id).unwrap();
+            coord.retire(&root, id).unwrap();
+        }
+        assert_eq!((root.charged(), root.outstanding()), (0, 0));
+    }
+
+    #[test]
+    fn successor_lanes_follows_semantic_chain_and_skips_resolved() {
+        let root = PageRoot::new(65536);
+        let instance = Instance::new().issue().unwrap();
+        let mut coord = CoordEngine::new(instance);
+        let slot = |index: usize| SlotKey {
+            index,
+            generation: 1,
+        };
+        let read = |index: usize| Effect {
+            target: EffectTarget::Object(slot(index)),
+            access: EffectAccess::Read,
+        };
+        let a = coord.register(&root, &[read(0)], &[]).unwrap();
+        let b = coord
+            .register(
+                &root,
+                &[read(1)],
+                &[DepSpec {
+                    pred: a,
+                    required_success: true,
+                }],
+            )
+            .unwrap();
+        let c = coord
+            .register(
+                &root,
+                &[read(2)],
+                &[DepSpec {
+                    pred: b,
+                    required_success: true,
+                }],
+            )
+            .unwrap();
+        let d = coord
+            .register(
+                &root,
+                &[read(3)],
+                &[DepSpec {
+                    pred: a,
+                    required_success: true,
+                }],
+            )
+            .unwrap();
+        for id in [a, b, c, d] {
+            coord.defer_object_grant(id);
+        }
+        coord.cancel(&root, d).unwrap();
+        let lanes = coord.successor_lanes(a);
+        for id in [a, b, c] {
+            assert_ne!(lanes & (1 << id.wait_lane()), 0, "missing lane for {id:?}");
+        }
+        assert_eq!(
+            lanes & (1 << d.wait_lane()),
+            0,
+            "resolved edge must be skipped"
+        );
+        // Canceling `a` cascades to required dependents b and c.
+        for id in [a, b, c] {
+            let _ = coord.cancel(&root, id);
+        }
+        for id in [a, b, c, d] {
+            coord.retire(&root, id).unwrap();
+        }
+        assert_eq!((root.charged(), root.outstanding()), (0, 0));
+    }
+
+    #[test]
+    fn add_dependency_distinguishes_inserted_from_noop() {
+        let root = PageRoot::new(65536);
+        let instance = Instance::new().issue().unwrap();
+        let mut coord = CoordEngine::new(instance);
+        let eff = |index: usize| Effect {
+            target: EffectTarget::Object(SlotKey {
+                index,
+                generation: 1,
+            }),
+            access: EffectAccess::Read,
+        };
+        // Already-terminal optional predecessor: no edge is linked.
+        let dead = coord.register(&root, &[eff(0)], &[]).unwrap();
+        coord.cancel(&root, dead).unwrap();
+        let succ = coord.register(&root, &[eff(1)], &[]).unwrap();
+        let noop = coord
+            .add_dependency_reconciling(&root, dead, succ, false, |_, _| {})
+            .unwrap();
+        assert!(matches!(noop, DependencyOutcome::NoOp));
+        // Live predecessor: the edge is inserted (callers publish then).
+        let live = coord.register(&root, &[eff(2)], &[]).unwrap();
+        let inserted = coord
+            .add_dependency_reconciling(&root, live, succ, true, |_, _| {})
+            .unwrap();
+        assert!(matches!(inserted, DependencyOutcome::Inserted));
+        // Already-failed required predecessor: succ is canceled and
+        // the outcome carries the cancellation events (no edge).
+        let succ3 = coord.register(&root, &[eff(3)], &[]).unwrap();
+        let canceled = coord
+            .add_dependency_reconciling(&root, dead, succ3, true, |_, _| {})
+            .unwrap();
+        assert!(matches!(canceled, DependencyOutcome::Canceled(_)));
+        for id in [dead, live, succ, succ3] {
+            let _ = coord.cancel(&root, id);
+            coord.retire(&root, id).unwrap();
+        }
+        assert_eq!((root.charged(), root.outstanding()), (0, 0));
+    }
+
+    // H04.1: mixed queue -> semantic -> accepted-owner chain, with
+    // disjoint vs overlapping byte-range queue edges.
+    #[test]
+    fn prove_waits_mixed_chain_and_byte_range_edges() {
+        let root = PageRoot::new(65536);
+        let instance = Instance::new().issue().unwrap();
+        let mut coord = CoordEngine::new(instance);
+        let slot = |index: usize| SlotKey {
+            index,
+            generation: 1,
+        };
+        let accepted = coord
+            .register(
+                &root,
+                &[Effect {
+                    target: EffectTarget::Object(slot(0)),
+                    access: EffectAccess::Read,
+                }],
+                &[],
+            )
+            .unwrap();
+        assert!(coord.try_grant(accepted).unwrap());
+        coord.accept_with_holders(accepted, 1).unwrap();
+        let token =
+            crate::reentrancy::ReentryToken::record_request(instance, slot(0), false, accepted);
+        let mid = coord
+            .register(
+                &root,
+                &[Effect {
+                    target: EffectTarget::Object(slot(1)),
+                    access: EffectAccess::ByteRangeWrite { start: 0, len: 16 },
+                }],
+                &[DepSpec {
+                    pred: accepted,
+                    required_success: true,
+                }],
+            )
+            .unwrap();
+        let disjoint = coord
+            .register(
+                &root,
+                &[Effect {
+                    target: EffectTarget::Object(slot(1)),
+                    access: EffectAccess::ByteRangeRead {
+                        start: 100,
+                        len: 16,
+                    },
+                }],
+                &[],
+            )
+            .unwrap();
+        let overlapping = coord
+            .register(
+                &root,
+                &[Effect {
+                    target: EffectTarget::Object(slot(1)),
+                    access: EffectAccess::ByteRangeRead { start: 8, len: 8 },
+                }],
+                &[],
+            )
+            .unwrap();
+        let (held, overflow) = crate::reentrancy::held_entries(instance);
+        assert!(!overflow);
+        // Disjoint ranges do not conflict: the queue edge to `mid` --
+        // and through it the semantic edge to the accepted owner --
+        // is not traversed.
+        assert_eq!(coord.prove_waits(disjoint, &held), WaitProof::NoCycle);
+        // Overlapping ranges conflict: queue edge to `mid`, then its
+        // semantic predecessor `accepted` is owned by this thread.
+        assert_eq!(coord.prove_waits(overlapping, &held), WaitProof::SelfCycle);
+        drop(token);
+        coord
+            .release_one_holder(&root, accepted, Ok(()), false)
+            .unwrap();
+        for id in [accepted, mid, disjoint, overlapping] {
+            let _ = coord.cancel(&root, id);
+            coord.retire(&root, id).unwrap();
+        }
+        assert_eq!((root.charged(), root.outstanding()), (0, 0));
+    }
+
+    // H04.2: successor walk unit-exhaustion returns the all-lane
+    // fallback instead of a precise mask that omits the writer
+    // queued after thousands of compatible readers.
+    #[test]
+    fn successor_lanes_unit_exhaustion_falls_back_to_broadcast() {
+        let root = PageRoot::new(64_000_000);
+        let instance = Instance::new().issue().unwrap();
+        let mut coord = CoordEngine::new(instance);
+        let target = EffectTarget::Object(SlotKey {
+            index: 9,
+            generation: 1,
+        });
+        let read = Effect {
+            target,
+            access: EffectAccess::Read,
+        };
+        let base = coord.register(&root, &[read], &[]).unwrap();
+        coord.defer_object_grant(base);
+        let mut readers = Vec::new();
+        for _ in 0..8300 {
+            let r = coord.register(&root, &[read], &[]).unwrap();
+            coord.defer_object_grant(r);
+            readers.push(r);
+        }
+        let writer = coord
+            .register(
+                &root,
+                &[Effect {
+                    target,
+                    access: EffectAccess::Write,
+                }],
+                &[],
+            )
+            .unwrap();
+        coord.defer_object_grant(writer);
+        assert_eq!(coord.successor_lanes(base), u16::MAX);
+        coord.cancel(&root, base).unwrap();
+        coord.retire(&root, base).unwrap();
+        coord.cancel(&root, writer).unwrap();
+        coord.retire(&root, writer).unwrap();
+        for r in readers {
+            coord.cancel(&root, r).unwrap();
+            coord.retire(&root, r).unwrap();
+        }
+        assert_eq!((root.charged(), root.outstanding()), (0, 0));
+    }
+
+    // H04.3: proof budget exhaustion with an actual lease holder on
+    // this thread (not an empty snapshot); charges return to
+    // baseline after teardown.
+    #[test]
+    fn prove_waits_budget_exhausted_with_actual_lease_holder() {
+        let root = PageRoot::new(4_000_000);
+        let instance = Instance::new().issue().unwrap();
+        let mut coord = CoordEngine::new(instance);
+        let token = crate::reentrancy::ReentryToken::record(
+            instance,
+            SlotKey {
+                index: 9,
+                generation: 1,
+            },
+            true,
+        );
+        let eff = Effect {
+            target: EffectTarget::Object(SlotKey {
+                index: 0,
+                generation: 1,
+            }),
+            access: EffectAccess::Write,
+        };
+        let mut writers = Vec::new();
+        for _ in 0..200 {
+            writers.push(coord.register(&root, &[eff], &[]).unwrap());
+        }
+        let last = *writers.last().unwrap();
+        let (held, overflow) = crate::reentrancy::held_entries(instance);
+        assert!(!overflow);
+        assert!(
+            held.iter().flatten().any(|h| h.owner.is_none()),
+            "actual fast-path lease must be in the snapshot"
+        );
+        assert_eq!(coord.prove_waits(last, &held), WaitProof::BudgetExhausted);
+        drop(token);
+        for id in writers {
+            coord.cancel(&root, id).unwrap();
+            coord.retire(&root, id).unwrap();
+        }
+        assert_eq!((root.charged(), root.outstanding()), (0, 0));
     }
 }

@@ -35,9 +35,10 @@ batch-held target is conservatively rejected (see `recovery.md`).
 Cross-thread cycles involving locks you hold yourself are outside the
 guarantee, order your own locks consistently.
 
-`try_read`/`try_write` never wait: they attempt the fast path and one
-non-blocking slow attempt, then clean up their registration and return
-`Conflict`.
+`try_read`/`try_write` never wait for a permission grant: they attempt
+the fast path and one non-blocking slow attempt, then clean up their
+registration and return `Conflict`. Like all entry points they may
+briefly wait on internal metadata locks; they are not wait-free.
 
 ## Deferred requests
 

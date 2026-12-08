@@ -17,9 +17,11 @@
 
 use std::alloc::{self, Layout};
 use std::marker::PhantomData;
+#[cfg(test)]
 use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
 use std::sync::Mutex;
+#[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering, fence};
 
 use crate::error::Error;
@@ -32,6 +34,7 @@ pub struct BackendStats {
     pub peak: usize,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailSchedule {
     None,
@@ -41,7 +44,9 @@ pub enum FailSchedule {
 
 pub struct FallibleBackend {
     stats: Mutex<BackendStats>,
+    #[cfg(test)]
     schedule: Mutex<FailSchedule>,
+    #[cfg(test)]
     calls: Mutex<usize>,
 }
 
@@ -55,11 +60,14 @@ impl FallibleBackend {
     pub fn new() -> Self {
         Self {
             stats: Mutex::new(BackendStats::default()),
+            #[cfg(test)]
             schedule: Mutex::new(FailSchedule::None),
+            #[cfg(test)]
             calls: Mutex::new(0),
         }
     }
 
+    #[cfg(test)]
     pub fn set_schedule(&self, schedule: FailSchedule) {
         *self.schedule.lock().unwrap() = schedule;
     }
@@ -73,6 +81,7 @@ impl FallibleBackend {
         *self.calls.lock().unwrap()
     }
 
+    #[cfg(test)]
     pub fn allocate<'a>(
         &'a self,
         ledger: &'a Ledger,
@@ -110,13 +119,16 @@ impl FallibleBackend {
         let padded = layout.padded_size();
         let align = layout.align();
 
-        let mut calls = self.calls.lock().unwrap();
-        *calls += 1;
-        let attempt = *calls;
-        drop(calls);
+        #[cfg(test)]
+        {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            let attempt = *calls;
+            drop(calls);
 
-        if *self.schedule.lock().unwrap() == FailSchedule::FailNth(attempt) {
-            return Err(Error::BackendFailure);
+            if *self.schedule.lock().unwrap() == FailSchedule::FailNth(attempt) {
+                return Err(Error::BackendFailure);
+            }
         }
 
         let ptr = if padded == 0 {
@@ -168,50 +180,7 @@ impl<'b> Drop for Allocation<'b> {
     }
 }
 
-pub(crate) struct Owned<'a, T> {
-    allocation: Allocation<'a>,
-    _marker: std::marker::PhantomData<T>,
-}
-
-impl<T> Owned<'_, T> {
-    pub(crate) fn get(&self) -> &T {
-        // SAFETY: allocate_owned initialized T and this borrow is shared.
-        unsafe { self.allocation.ptr.cast::<T>().as_ref() }
-    }
-
-    pub(crate) fn get_mut(&mut self) -> &mut T {
-        // SAFETY: allocate_owned initialized T and this borrow is exclusive.
-        unsafe { self.allocation.ptr.cast::<T>().as_mut() }
-    }
-}
-
-impl FallibleBackend {
-    pub(crate) fn allocate_owned<'a, T>(
-        &'a self,
-        ledger: &'a Ledger,
-        value: T,
-    ) -> Result<Owned<'a, T>, Error> {
-        assert_ne!(std::mem::size_of::<T>(), 0);
-        let layout =
-            CheckedLayout::from_size_align(std::mem::size_of::<T>(), std::mem::align_of::<T>())
-                .expect("type layout is valid");
-        let allocation = self.allocate(ledger, layout)?;
-        // SAFETY: allocation has T's layout and is exclusively owned here.
-        unsafe { allocation.ptr.cast::<T>().as_ptr().write(value) };
-        Ok(Owned {
-            allocation,
-            _marker: std::marker::PhantomData,
-        })
-    }
-}
-
-impl<T> Drop for Owned<'_, T> {
-    fn drop(&mut self) {
-        // SAFETY: allocate_owned initialized this T, which is dropped exactly once.
-        unsafe { self.allocation.ptr.cast::<T>().as_ptr().drop_in_place() };
-    }
-}
-
+#[cfg(test)]
 struct SharedInner<'a, T> {
     refs: AtomicUsize,
     allocation: ManuallyDrop<Allocation<'a>>,
@@ -222,11 +191,13 @@ struct SharedInner<'a, T> {
 ///
 /// Cloning increments the atomic refcount without allocating. Dropping the last
 /// handle drops `T` in place and then deallocates and releases the ledger charge.
+#[cfg(test)]
 pub(crate) struct SharedOwned<'a, T> {
     ptr: NonNull<SharedInner<'a, T>>,
     _marker: PhantomData<T>,
 }
 
+#[cfg(test)]
 impl<'a, T> SharedOwned<'a, T> {
     fn refs(&self) -> &AtomicUsize {
         // SAFETY: `self.ptr` stays valid until the last handle drops after an
@@ -245,6 +216,7 @@ impl<'a, T> SharedOwned<'a, T> {
     }
 }
 
+#[cfg(test)]
 impl<T> Clone for SharedOwned<'_, T> {
     fn clone(&self) -> Self {
         let prev = self.refs().fetch_add(1, Ordering::Relaxed);
@@ -258,6 +230,7 @@ impl<T> Clone for SharedOwned<'_, T> {
     }
 }
 
+#[cfg(test)]
 impl<T> Drop for SharedOwned<'_, T> {
     fn drop(&mut self) {
         if self.refs().fetch_sub(1, Ordering::Release) != 1 {
@@ -286,6 +259,7 @@ impl<T> Drop for SharedOwned<'_, T> {
 }
 
 impl FallibleBackend {
+    #[cfg(test)]
     pub(crate) fn allocate_shared<'a, T>(
         &'a self,
         ledger: &'a Ledger,
@@ -393,10 +367,6 @@ impl RawAllocation {
     pub(crate) fn ptr(&self) -> NonNull<u8> {
         self.ptr
     }
-
-    pub(crate) fn layout(&self) -> CheckedLayout {
-        self.layout
-    }
 }
 
 /// Lifetime-free charged `T` allocation for movable root-owned structures.
@@ -427,14 +397,6 @@ impl<T> RawOwned<T> {
         // before deallocating `self.raw`.
         unsafe { self.raw.ptr.cast::<T>().as_ptr().drop_in_place() };
         backend.deallocate_raw(ledger, self.raw);
-    }
-
-    pub(crate) fn take_and_free(self, backend: &FallibleBackend, ledger: &Ledger) -> T {
-        // SAFETY: `T` is initialized and owned uniquely here; read moves `T`
-        // out once before deallocating `self.raw`.
-        let value = unsafe { self.raw.ptr.cast::<T>().as_ptr().read() };
-        backend.deallocate_raw(ledger, self.raw);
-        value
     }
 }
 
